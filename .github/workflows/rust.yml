@@ -44,9 +44,6 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path portable/kiria | Out-Null
           Copy-Item target/release/kiria.exe portable/kiria/
-          Copy-Item README.md, LICENSE portable/kiria/
-          # marker file: keeps settings + token beside the exe instead of %APPDATA% / the keychain
-          New-Item -ItemType File -Force -Path portable/kiria/portable.flag | Out-Null
           Compress-Archive -Path portable/kiria/* -DestinationPath dist/kiria-windows-portable.zip -Force
 
       - name: Package (Unix)
