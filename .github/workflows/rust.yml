@@ -1,22 +1,86 @@
-name: Rust
+name: Release builds
 
 on:
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
+    tags: ["v*"]
+  workflow_dispatch:
 
-env:
-  CARGO_TERM_COLOR: always
+permissions:
+  contents: write
 
 jobs:
   build:
-
-    runs-on: ubuntu-latest
-
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x64, bin: gihrust.exe }
+          - { os: ubuntu-22.04,   name: linux-x64,   bin: gihrust }
+          - { os: macos-15,   name: macos-arm64, bin: gihrust }
+          - { os: macos-15-intel,       name: macos-x64,   bin: gihrust }
+    runs-on: ${{ matrix.os }}
     steps:
-    - uses: actions/checkout@v4
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libgtk-3-dev libdbus-1-dev libxkbcommon-dev libayatana-appindicator3-dev libxdo-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Read version from Cargo.toml
+        if: runner.os == 'Windows'
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
+          echo "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Portable zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path portable/GihRust | Out-Null
+          Copy-Item target/release/gihrust.exe portable/GihRust/
+          Copy-Item README.md, LICENSE portable/GihRust/
+          # marker file: keeps settings + token beside the exe instead of %APPDATA% / the keychain
+          New-Item -ItemType File -Force -Path portable/GihRust/portable.flag | Out-Null
+          Compress-Archive -Path portable/GihRust/* -DestinationPath dist/GihRust-windows-portable.zip -Force
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist
+          tar -C target/release -czf dist/GihRust-${{ matrix.name }}.tar.gz ${{ matrix.bin }} -C ../.. README.md LICENSE
+
+      - name: Upload artifact (Windows portable)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GihRust-windows-portable
+          path: dist/GihRust-windows-portable.zip
+
+      - name: Upload artifact (Linux / macOS)
+        if: runner.os != 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GihRust-${{ matrix.name }}
+          path: dist/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
