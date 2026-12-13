@@ -1,9 +1,6 @@
 name: Release builds
 
-on:
-  push:
-    tags: ["v*"]
-  workflow_dispatch:
+on: [push, workflow_dispatch]
 
 permissions:
   contents: write
