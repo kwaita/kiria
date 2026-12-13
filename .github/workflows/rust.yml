@@ -43,6 +43,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path portable/kiria | Out-Null
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/kiria.exe portable/kiria/
           Compress-Archive -Path portable/kiria/* -DestinationPath dist/kiria-windows-portable.zip -Force
 
@@ -50,7 +51,7 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist
-          tar -C target/release -czf dist/kiria-${{ matrix.name }}.tar.gz ${{ matrix.bin }} -C ../.. README.md LICENSE
+          tar -C target/release -czf dist/kiria-${{ matrix.name }}.tar.gz ${{ matrix.bin }} -C ../.. LICENSE
 
       - name: Upload artifact (Windows portable)
         if: runner.os == 'Windows'
