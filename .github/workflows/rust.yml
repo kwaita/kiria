@@ -11,10 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, name: windows-x64, bin: gihrust.exe }
-          - { os: ubuntu-22.04,   name: linux-x64,   bin: gihrust }
-          - { os: macos-15,   name: macos-arm64, bin: gihrust }
-          - { os: macos-15-intel,       name: macos-x64,   bin: gihrust }
+          - { os: windows-latest, name: windows-x64, bin: kiria.exe }
+          - { os: ubuntu-22.04,   name: linux-x64,   bin: kiria }
+          - { os: macos-15,   name: macos-arm64, bin: kiria }
+          - { os: macos-15-intel,       name: macos-x64,   bin: kiria }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -42,31 +42,31 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path portable/GihRust | Out-Null
-          Copy-Item target/release/gihrust.exe portable/GihRust/
-          Copy-Item README.md, LICENSE portable/GihRust/
+          New-Item -ItemType Directory -Force -Path portable/kiria | Out-Null
+          Copy-Item target/release/kiria.exe portable/kiria/
+          Copy-Item README.md, LICENSE portable/kiria/
           # marker file: keeps settings + token beside the exe instead of %APPDATA% / the keychain
-          New-Item -ItemType File -Force -Path portable/GihRust/portable.flag | Out-Null
-          Compress-Archive -Path portable/GihRust/* -DestinationPath dist/GihRust-windows-portable.zip -Force
+          New-Item -ItemType File -Force -Path portable/kiria/portable.flag | Out-Null
+          Compress-Archive -Path portable/kiria/* -DestinationPath dist/kiria-windows-portable.zip -Force
 
       - name: Package (Unix)
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist
-          tar -C target/release -czf dist/GihRust-${{ matrix.name }}.tar.gz ${{ matrix.bin }} -C ../.. README.md LICENSE
+          tar -C target/release -czf dist/kiria-${{ matrix.name }}.tar.gz ${{ matrix.bin }} -C ../.. README.md LICENSE
 
       - name: Upload artifact (Windows portable)
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: GihRust-windows-portable
-          path: dist/GihRust-windows-portable.zip
+          name: kiria-windows-portable
+          path: dist/kiria-windows-portable.zip
 
       - name: Upload artifact (Linux / macOS)
         if: runner.os != 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: GihRust-${{ matrix.name }}
+          name: kiria-${{ matrix.name }}
           path: dist/*
 
   release:
