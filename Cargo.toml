@@ -1,0 +1,22 @@
+[package]
+name = "kiria"
+version = "0.1.0"
+edition = "2021"
+description = "yet another code editor, trying to be good :3"
+
+[dependencies]
+eframe = { git = "https://github.com/emilk/egui", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "x11",
+    "wayland",
+] }
+egui_extras = { git = "https://github.com/emilk/egui", default-features = false, features = ["svg"] }
+egui-material3 = { git = "https://github.com/nikescar/egui-material3", rev = "67d964728e59351408ea8659a6c1f6b5a1f8ec4d" }
+rfd = "0.15"
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
