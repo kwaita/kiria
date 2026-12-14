@@ -1,14 +1,18 @@
+//! The folder / file tree shown on the left.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use egui_material3::{TreeViewItem, TreeViewState};
 
+/// Directories that are never listed (build output, VCS data, dependencies).
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".hg", ".svn"];
 const MAX_DEPTH: usize = 16;
 const MAX_ENTRIES: usize = 20_000;
 
 pub struct Explorer {
     pub root: Option<PathBuf>,
+    /// Every file shown in the tree (used by search).
     pub files: Vec<PathBuf>,
     pub items: Vec<TreeViewItem>,
     pub state: TreeViewState,
@@ -24,6 +28,7 @@ impl Explorer {
         }
     }
 
+    /// Scans `root` and shows it as the single top-level, expanded node.
     pub fn open_folder(&mut self, root: &Path) {
         let mut budget = MAX_ENTRIES;
         let mut files = Vec::new();
@@ -53,6 +58,7 @@ impl Explorer {
         }
     }
 
+    /// Marks `path` as the only selected file and expands its parents.
     pub fn reveal(&mut self, path: Option<&Path>) {
         self.state.selected.clear();
         let (Some(path), Some(root)) = (path, self.root.as_ref()) else {
@@ -72,6 +78,7 @@ impl Explorer {
         self.state.set_selected(&id_of(path), true);
     }
 
+    /// Makes `path` the only selected row (no expanding).
     pub fn select_only(&mut self, path: Option<&Path>) {
         self.state.selected.clear();
         if let Some(p) = path {
@@ -79,6 +86,8 @@ impl Explorer {
         }
     }
 
+    /// The file whose row was newly selected by a click this frame, if any.
+    /// `current` is the file that was selected before the click.
     pub fn clicked_file(&self, current: Option<&Path>) -> Option<PathBuf> {
         let current = current.map(id_of);
         self.state
@@ -113,6 +122,7 @@ fn scan(
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let path = entry.path();
+        // `file_type` does not follow symlinks, which avoids symlink loops.
         let Ok(kind) = entry.file_type() else { continue };
         if kind.is_dir() {
             if IGNORED_DIRS.contains(&name.as_str()) {
@@ -137,6 +147,7 @@ fn scan(
         *budget -= 1;
         let mut item = TreeViewItem::new(id_of(&path), name)
             .icon("folder")
+            // Folders are not "selected"; a click on the row expands/collapses.
             .selectable(false);
         item.children = scan(&path, depth + 1, budget, files_out);
         out.push(item);

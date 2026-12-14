@@ -1,3 +1,5 @@
+//! The top bar: logo, File / Edit / Help menus, search field, theme toggle.
+
 use eframe::egui::{
     self, vec2, Align, Key, KeyboardShortcut, Layout, Margin, Modifiers, Rect, RichText,
 };
@@ -27,6 +29,12 @@ pub const SC_SAVE_AS: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::S
 pub const SC_CLOSE: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::W);
 pub const SC_QUIT: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::Q);
 pub const SC_FIND: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::F);
+pub const SC_REPLACE: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::H);
+pub const SC_FIND_FILES: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::F);
+pub const SC_PALETTE: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::P);
+pub const SC_SETTINGS: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::Comma);
+pub const SC_FIND_NEXT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F3);
+pub const SC_FIND_PREV: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F3);
 
 pub const SEARCH_ID: &str = "hac_search";
 
@@ -41,10 +49,24 @@ pub enum Action {
     Quit,
     Edit(EditCommand),
     Find,
+    Replace,
+    FindNext,
+    FindPrev,
+    FindInFiles,
     ToggleTheme,
+    ToggleSyntax,
+    ToggleAutosave,
+    FontBigger,
+    FontSmaller,
+    RefreshExplorer,
+    Settings,
+    Palette,
+    GoToLine(usize),
     About,
     Shortcuts,
+    /// Open search result number `n` (suggestion index).
     OpenHit(usize),
+    /// Enter was pressed in the search field: search the whole folder.
     SearchProject,
 }
 
@@ -90,6 +112,8 @@ fn entries(menu: Menu) -> Vec<Entry> {
             item("Save As…", "save_as", Some(SC_SAVE_AS), Action::SaveAs),
             Entry::Separator,
             item("Close File", "close", Some(SC_CLOSE), Action::CloseTab),
+            Entry::Separator,
+            item("Settings…", "settings", Some(SC_SETTINGS), Action::Settings),
             item("Quit", "exit_to_app", Some(SC_QUIT), Action::Quit),
         ],
         Menu::Edit => vec![
@@ -132,14 +156,18 @@ fn entries(menu: Menu) -> Vec<Entry> {
                 Action::Edit(EditCommand::SelectAll),
             ),
             item("Find…", "search", Some(SC_FIND), Action::Find),
+            item("Replace…", "find_replace", Some(SC_REPLACE), Action::Replace),
+            item("Find in Files", "manage_search", Some(SC_FIND_FILES), Action::FindInFiles),
         ],
         Menu::Help => vec![
+            item("Command Palette…", "terminal", Some(SC_PALETTE), Action::Palette),
             item("Keyboard Shortcuts", "keyboard", None, Action::Shortcuts),
             item("About Kiria", "info", None, Action::About),
         ],
     }
 }
 
+/// Draws the bar's contents. `open_menu` is the menu that is currently open.
 pub fn show(
     ui: &mut egui::Ui,
     open_menu: &mut Option<Menu>,
@@ -153,6 +181,7 @@ pub fn show(
     ui.horizontal_centered(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
 
+        // Logo + name. The logo is assets/logo.svg, compiled into the binary.
         ui.add(
             egui::Image::new(egui::include_image!("../assets/logo.svg"))
                 .fit_to_exact_size(vec2(28.0, 28.0)),
@@ -175,6 +204,7 @@ pub fn show(
             if resp.clicked() {
                 *open_menu = if *open_menu == Some(menu) { None } else { Some(menu) };
             } else if resp.hovered() && open_menu.is_some() && *open_menu != Some(menu) {
+                // While one menu is open, hovering a neighbour switches to it.
                 *open_menu = Some(menu);
             }
             if *open_menu == Some(menu) {
@@ -182,7 +212,15 @@ pub fn show(
             }
         }
 
+        // Right side: theme toggle, then the search field.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add(icon_button_standard("settings"))
+                .on_hover_text("Settings")
+                .clicked()
+            {
+                actions.push(Action::Settings);
+            }
             let icon = if dark { "light_mode" } else { "dark_mode" };
             if ui
                 .add(icon_button_standard(icon))
@@ -217,7 +255,7 @@ pub fn show(
             };
 
             let out = MaterialSearch::new(SEARCH_ID, &mut search.query)
-                .placeholder("Search  (Ctrl+F)")
+                .placeholder("Search files  (Ctrl+Shift+F)")
                 .mode(SearchViewMode::Docked)
                 .height(36.0)
                 .width(380.0)
@@ -234,6 +272,7 @@ pub fn show(
         });
     });
 
+    // Menu popups (drawn after the bar so they float above it).
     for (menu, rect) in anchors {
         let spec = entries(menu);
         let mut open = true;
@@ -268,6 +307,7 @@ pub fn show(
     }
 }
 
+/// Panel frame for the top bar.
 pub fn frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::new()
         .fill(theme::color(ctx, ColorRole::SurfaceContainer))

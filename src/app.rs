@@ -1,69 +1,192 @@
-use std::path::Path;
+//! Application state and the main UI loop.
+
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, vec2, Align, Align2, Color32, FontId, Id, Layout, Margin, Order, Rect, RichText, Sense,
-    UiBuilder,
+    self, vec2, Align, Align2, Color32, FontId, Id, Key, Layout, Margin, Order,
+    PointerButton, Pos2, Rect, RichText, Sense, UiBuilder,
 };
 use egui_material3::{
-    dialog::DialogCloseReason, icon_button_standard, material_symbol::material_symbol_text,
+    dialog::DialogCloseReason,
+    icon_button_standard,
+    material_symbol::material_symbol_text,
+    menu::{menu_item, MaterialMenu},
     ColorRole, MaterialButton, MaterialDialog, MaterialTreeView,
 };
 
 use crate::docs::{Doc, Jump};
 use crate::editor::{self, EditCommand};
-use crate::explorer::Explorer;
+use crate::explorer::{id_of, Explorer};
+use crate::find::FindState;
+use crate::palette::{self, PaletteState};
 use crate::search::{SearchState, Target};
+use crate::storage::{self, Session, SessionDoc, Settings, WindowState};
 use crate::theme;
 use crate::topbar::{self, Action, Menu};
 
-enum Dialog {
+// ------------------------------------------------------------------- dialogs
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Appearance,
+    Editor,
+    Files,
     About,
-    Shortcuts,
-    ConfirmClose(u64),
-    ConfirmQuit,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptKind {
+    NewFile,
+    NewFolder,
+    Rename,
+}
+
+struct Prompt {
+    kind: PromptKind,
+    /// Folder the new entry is created in (new file / folder).
+    dir: PathBuf,
+    /// The entry being renamed.
+    target: Option<PathBuf>,
+    input: String,
+    fresh: bool,
+}
+
+enum Dialog {
+    Shortcuts,
+    Settings,
+    ConfirmClose(u64),
+    ConfirmQuit,
+    ConfirmDelete(PathBuf),
+    Prompt(Prompt),
+    /// Unsaved work found after a crash.
+    Recover,
+}
+
+// -------------------------------------------------------- explorer actions
+
+struct TreeMenu {
+    pos: Pos2,
+    target: Option<PathBuf>,
+    is_dir: bool,
+    is_root: bool,
+}
+
+#[derive(Clone)]
+enum TreeAct {
+    Open(PathBuf),
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    Rename(PathBuf),
+    Delete(PathBuf),
+    CopyPath(PathBuf),
+    CopyRelPath(PathBuf),
+    Refresh,
+}
+
+fn visible_paths(items: &[egui_material3::TreeViewItem], state: &egui_material3::TreeViewState, out: &mut Vec<String>) {
+    for item in items {
+        out.push(item.id.clone());
+        if item.has_children() && state.is_expanded(&item.id) {
+            visible_paths(&item.children, state, out);
+        }
+    }
+}
+
+fn valid_name(name: &str) -> Result<(), String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("The name cannot be empty".into());
+    }
+    if n == "." || n == ".." || n.contains(['/', '\\', '\0']) {
+        return Err("That is not a valid file name".into());
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------------- app
+
 pub struct App {
-    dark: bool,
+    settings: Settings,
+    saved_settings: Settings,
+    applied_theme: (bool, [u8; 3]),
     explorer: Explorer,
     docs: Vec<Doc>,
     active: usize,
     next_doc_id: u64,
     untitled_counter: u32,
     search: SearchState,
+    find: FindState,
     open_menu: Option<Menu>,
     pending_cmd: Option<EditCommand>,
     focus_editor: bool,
     toast: Option<(String, Instant)>,
     dialog: Option<Dialog>,
+    settings_tab: SettingsTab,
+    palette: Option<PaletteState>,
+    palette_cmds: Vec<palette::Cmd>,
+    tree_menu: Option<TreeMenu>,
     allow_quit: bool,
     last_title: String,
+    recovered: Vec<storage::RecoveredDoc>,
+    // status bar
+    cursor_info: (usize, usize, usize, usize),
+    // persistence
+    window: WindowState,
+    last_session_json: String,
+    last_persist: Instant,
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(
+        settings: Settings,
+        session: Session,
+        cli_path: Option<PathBuf>,
+    ) -> Self {
         let mut app = Self {
-            dark: true,
+            applied_theme: (settings.dark, settings.seed),
+            saved_settings: settings.clone(),
+            settings,
             explorer: Explorer::empty(),
             docs: Vec::new(),
             active: 0,
             next_doc_id: 1,
             untitled_counter: 0,
             search: SearchState::default(),
+            find: FindState::default(),
             open_menu: None,
             pending_cmd: None,
             focus_editor: true,
             toast: None,
             dialog: None,
+            settings_tab: SettingsTab::Appearance,
+            palette: None,
+            palette_cmds: palette::all_commands(),
+            tree_menu: None,
             allow_quit: false,
             last_title: String::new(),
+            recovered: Vec::new(),
+            cursor_info: (1, 1, 0, 1),
+            window: session.window.clone().unwrap_or_default(),
+            last_session_json: String::new(),
+            last_persist: Instant::now(),
         };
         app.new_file();
+        if let Some(p) = cli_path {
+            app.open_arg(&p);
+        } else if app.settings.restore_session {
+            app.restore_session(&session);
+        }
+        app.recovered = storage::recovery_list();
+        if !app.recovered.is_empty() {
+            app.dialog = Some(Dialog::Recover);
+        }
         app
     }
 
-    pub fn open_arg(&mut self, path: &Path) {
+    /// Opens a path given on the command line: a folder, or a file.
+    fn open_arg(&mut self, path: &Path) {
         if path.is_dir() {
             self.explorer.open_folder(path);
         } else if path.is_file() {
@@ -74,7 +197,167 @@ impl App {
         }
     }
 
-    // docs
+    // ------------------------------------------------------------- session
+
+    fn restore_session(&mut self, s: &Session) {
+        if let Some(root) = s.root.as_deref().map(PathBuf::from).filter(|p| p.is_dir()) {
+            self.explorer.open_folder(&root);
+            for id in &s.expanded {
+                self.explorer.state.set_expanded(id, true);
+            }
+        }
+        let mut opened = Vec::new();
+        for d in &s.docs {
+            let p = PathBuf::from(&d.path);
+            if p.is_file() {
+                self.open_path(&p);
+                if let Some(doc) = self.docs.iter_mut().find(|x| x.path.as_deref() == Some(p.as_path())) {
+                    doc.jump = Some(Jump {
+                        start: d.cursor,
+                        end: d.cursor,
+                        select: true,
+                        focus: true,
+                    });
+                    opened.push(doc.id);
+                }
+            }
+        }
+        if let Some(id) = opened.get(s.active).or(opened.first()) {
+            if let Some(i) = self.docs.iter().position(|d| d.id == *id) {
+                self.activate(i);
+            }
+        }
+    }
+
+    fn build_session(&self) -> Session {
+        let with_path: Vec<&Doc> = self.docs.iter().filter(|d| d.path.is_some()).collect();
+        let active_id = self.docs.get(self.active).map(|d| d.id);
+        Session {
+            root: self
+                .explorer
+                .root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            docs: with_path
+                .iter()
+                .map(|d| SessionDoc {
+                    path: d.path.as_ref().unwrap().to_string_lossy().into_owned(),
+                    cursor: d.cursor_char,
+                })
+                .collect(),
+            active: with_path
+                .iter()
+                .position(|d| Some(d.id) == active_id)
+                .unwrap_or(0),
+            expanded: {
+                let mut v: Vec<String> = self
+                    .explorer
+                    .state
+                    .expanded
+                    .iter()
+                    .filter(|(_, on)| **on)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                v.sort();
+                v
+            },
+            window: Some(self.window.clone()),
+        }
+    }
+
+    fn persist(&mut self, force: bool) {
+        if !force && self.last_persist.elapsed() < Duration::from_millis(900) {
+            return;
+        }
+        self.last_persist = Instant::now();
+        if self.settings != self.saved_settings {
+            self.settings.save();
+            self.saved_settings = self.settings.clone();
+        }
+        let json = self.build_session().to_json();
+        if json != self.last_session_json {
+            Session::save_json(&json);
+            self.last_session_json = json;
+        }
+    }
+
+    /// Autosave to disk and crash-recovery snapshots.
+    fn background_work(&mut self) {
+        let now = Instant::now();
+
+        if self.settings.autosave {
+            let delay = Duration::from_secs_f32(self.settings.autosave_delay_secs);
+            for i in 0..self.docs.len() {
+                let d = &self.docs[i];
+                let due = d.dirty
+                    && d.path.is_some()
+                    && d.last_edit.is_some_and(|t| now.duration_since(t) >= delay);
+                if due {
+                    let path = d.path.clone().unwrap();
+                    if let Err(e) = self.docs[i].save_to(&path) {
+                        self.docs[i].last_edit = None;
+                        self.say(format!("Autosave failed: {e}"));
+                    }
+                }
+            }
+        }
+
+        for d in &mut self.docs {
+            if d.dirty && d.snapshot_rev != Some(d.rev) {
+                let idle = d
+                    .last_edit
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(800));
+                let stale = d
+                    .last_snapshot
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(4));
+                if idle || stale {
+                    storage::recovery_write(&d.recovery_key, &d.snapshot());
+                    d.snapshot_rev = Some(d.rev);
+                    d.last_snapshot = Some(now);
+                }
+            }
+        }
+    }
+
+    fn restore_recovered(&mut self) {
+        let list = std::mem::take(&mut self.recovered);
+        let count = list.len();
+        for r in list {
+            let existing = r
+                .path
+                .as_deref()
+                .and_then(|p| self.docs.iter().position(|d| d.path.as_deref() == Some(Path::new(p))));
+            let id = self.alloc_id();
+            self.untitled_counter += 1;
+            let doc = Doc::from_recovered(id, self.untitled_counter, r);
+            match existing {
+                Some(i) => {
+                    storage::recovery_remove(&self.docs[i].recovery_key);
+                    self.docs[i] = doc;
+                }
+                None => {
+                    // Drop an untouched empty "Untitled" tab first.
+                    if self.docs.len() == 1
+                        && self.docs[0].path.is_none()
+                        && !self.docs[0].dirty
+                        && self.docs[0].text.is_empty()
+                    {
+                        self.docs.clear();
+                    }
+                    self.docs.push(doc);
+                }
+            }
+        }
+        // Old snapshot files are replaced by the new ones on the next tick.
+        storage::recovery_clear_all();
+        if !self.docs.is_empty() {
+            self.activate(self.docs.len() - 1);
+        }
+        self.say(format!("Restored {count} unsaved file{}", if count == 1 { "" } else { "s" }));
+    }
+
+    // ---------------------------------------------------------------- docs
+
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_doc_id;
         self.next_doc_id += 1;
@@ -113,6 +396,7 @@ impl App {
         let id = self.alloc_id();
         match Doc::open(id, path) {
             Ok(doc) => {
+                // Replace an untouched empty "Untitled" tab instead of piling up.
                 if self.docs.len() == 1
                     && self.docs[0].path.is_none()
                     && !self.docs[0].dirty
@@ -189,9 +473,11 @@ impl App {
         if index >= self.docs.len() {
             return;
         }
-        self.docs.remove(index);
+        let doc = self.docs.remove(index);
+        storage::recovery_remove(&doc.recovery_key);
         if self.docs.is_empty() {
             self.active = 0;
+            self.find.open = false;
             self.explorer.reveal(None);
         } else {
             let next = if index < self.active || self.active >= self.docs.len() {
@@ -215,7 +501,167 @@ impl App {
         self.docs.iter().any(|d| d.dirty)
     }
 
-    // actions
+    // ------------------------------------------------------ file operations
+
+    fn create_entry(&mut self, kind: PromptKind, dir: &Path, name: &str) -> Result<(), String> {
+        valid_name(name)?;
+        let path = dir.join(name.trim());
+        if path.exists() {
+            return Err(format!("“{}” already exists", name.trim()));
+        }
+        match kind {
+            PromptKind::NewFile => {
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|e| e.to_string())?;
+            }
+            PromptKind::NewFolder => fs::create_dir(&path).map_err(|e| e.to_string())?,
+            PromptKind::Rename => unreachable!(),
+        }
+        self.explorer.refresh();
+        self.explorer.state.set_expanded(&id_of(dir), true);
+        if kind == PromptKind::NewFile {
+            self.open_path(&path);
+        }
+        Ok(())
+    }
+
+    fn rename_entry(&mut self, old: &Path, name: &str) -> Result<(), String> {
+        valid_name(name)?;
+        let new = old
+            .parent()
+            .ok_or("Cannot rename this item")?
+            .join(name.trim());
+        if new == old {
+            return Ok(());
+        }
+        if new.exists() {
+            return Err(format!("“{}” already exists", name.trim()));
+        }
+        fs::rename(old, &new).map_err(|e| e.to_string())?;
+        for d in &mut self.docs {
+            if let Some(p) = &d.path {
+                if p == old || p.starts_with(old) {
+                    let rest = p.strip_prefix(old).unwrap_or(Path::new(""));
+                    let np = if rest.as_os_str().is_empty() { new.clone() } else { new.join(rest) };
+                    d.lang = crate::highlight::Lang::from_path(Some(&np));
+                    d.path = Some(np);
+                }
+            }
+        }
+        self.explorer.refresh();
+        let active = self.docs.get(self.active).and_then(|d| d.path.clone());
+        self.explorer.reveal(active.as_deref());
+        Ok(())
+    }
+
+    fn delete_entry(&mut self, path: &Path) -> Result<(), String> {
+        let res = if path.is_dir() {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        res.map_err(|e| e.to_string())?;
+        let mut i = self.docs.len();
+        while i > 0 {
+            i -= 1;
+            if self.docs[i]
+                .path
+                .as_deref()
+                .is_some_and(|p| p == path || p.starts_with(path))
+            {
+                self.close_doc(i);
+            }
+        }
+        self.explorer.refresh();
+        Ok(())
+    }
+
+    fn handle_tree(&mut self, ctx: &egui::Context, act: TreeAct) {
+        match act {
+            TreeAct::Open(p) => self.open_path(&p),
+            TreeAct::NewFile(dir) => self.start_prompt(PromptKind::NewFile, dir, None, String::new()),
+            TreeAct::NewFolder(dir) => {
+                self.start_prompt(PromptKind::NewFolder, dir, None, String::new())
+            }
+            TreeAct::Rename(p) => {
+                let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+                let name = display_name(&p);
+                self.start_prompt(PromptKind::Rename, dir, Some(p), name);
+            }
+            TreeAct::Delete(p) => self.dialog = Some(Dialog::ConfirmDelete(p)),
+            TreeAct::CopyPath(p) => {
+                ctx.copy_text(p.to_string_lossy().into_owned());
+                self.say("Path copied");
+            }
+            TreeAct::CopyRelPath(p) => {
+                let rel = self
+                    .explorer
+                    .root
+                    .as_deref()
+                    .and_then(|r| p.strip_prefix(r).ok())
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .into_owned();
+                ctx.copy_text(rel);
+                self.say("Relative path copied");
+            }
+            TreeAct::Refresh => self.explorer.refresh(),
+        }
+    }
+
+    fn start_prompt(&mut self, kind: PromptKind, dir: PathBuf, target: Option<PathBuf>, input: String) {
+        self.dialog = Some(Dialog::Prompt(Prompt {
+            kind,
+            dir,
+            target,
+            input,
+            fresh: true,
+        }));
+    }
+
+    // ------------------------------------------------------------- actions
+
+    fn apply_settings(&mut self, ctx: &egui::Context) {
+        let now = (self.settings.dark, self.settings.seed);
+        if now != self.applied_theme {
+            theme::apply(ctx, now.0, now.1);
+            self.applied_theme = now;
+        }
+    }
+
+    fn open_find(&mut self, ctx: &egui::Context, replace: bool) {
+        if self.docs.is_empty() {
+            return;
+        }
+        self.find.open = true;
+        self.find.focus_query = true;
+        if replace {
+            self.find.show_replace = true;
+        }
+        if let Some(doc) = self.docs.get(self.active) {
+            if let Some(sel) = editor::selected_text(ctx, doc) {
+                if !sel.contains('\n') && sel.chars().count() <= 100 {
+                    self.find.query = sel;
+                }
+            }
+        }
+    }
+
+    fn find_step(&mut self, forward: bool, select: bool) {
+        let range = if forward { self.find.next() } else { self.find.prev() };
+        if let (Some((s, e)), Some(doc)) = (range, self.docs.get_mut(self.active)) {
+            doc.jump = Some(Jump {
+                start: s,
+                end: e,
+                select,
+                focus: select,
+            });
+        }
+    }
+
     fn handle(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::NewFile => self.new_file(),
@@ -265,12 +711,59 @@ impl App {
                     self.pending_cmd = Some(cmd);
                 }
             }
-            Action::Find => egui_material3::search::set_expanded(ctx, topbar::SEARCH_ID, true),
-            Action::ToggleTheme => {
-                self.dark = !self.dark;
-                theme::apply(ctx, self.dark);
+            Action::Find => self.open_find(ctx, false),
+            Action::Replace => self.open_find(ctx, true),
+            Action::FindNext => {
+                if self.find.open {
+                    self.find_step(true, true);
+                } else {
+                    self.open_find(ctx, false);
+                }
             }
-            Action::About => self.dialog = Some(Dialog::About),
+            Action::FindPrev => {
+                if self.find.open {
+                    self.find_step(false, true);
+                } else {
+                    self.open_find(ctx, false);
+                }
+            }
+            Action::FindInFiles => egui_material3::search::set_expanded(ctx, topbar::SEARCH_ID, true),
+            Action::ToggleTheme => self.settings.dark = !self.settings.dark,
+            Action::ToggleSyntax => {
+                self.settings.syntax_highlighting = !self.settings.syntax_highlighting;
+                let on = self.settings.syntax_highlighting;
+                self.say(format!("Syntax highlighting {}", if on { "on" } else { "off" }));
+            }
+            Action::ToggleAutosave => {
+                self.settings.autosave = !self.settings.autosave;
+                let on = self.settings.autosave;
+                self.say(format!("Autosave {}", if on { "on" } else { "off" }));
+            }
+            Action::FontBigger => self.settings.font_size = (self.settings.font_size + 1.0).min(32.0),
+            Action::FontSmaller => self.settings.font_size = (self.settings.font_size - 1.0).max(9.0),
+            Action::RefreshExplorer => self.explorer.refresh(),
+            Action::Settings => self.dialog = Some(Dialog::Settings),
+            Action::Palette => {
+                self.palette = Some(PaletteState {
+                    fresh: true,
+                    ..Default::default()
+                })
+            }
+            Action::GoToLine(n) => {
+                if let Some(doc) = self.docs.get_mut(self.active) {
+                    let at = editor::line_start_char(&doc.text, n.saturating_sub(1));
+                    doc.jump = Some(Jump {
+                        start: at,
+                        end: at,
+                        select: true,
+                        focus: true,
+                    });
+                }
+            }
+            Action::About => {
+                self.settings_tab = SettingsTab::About;
+                self.dialog = Some(Dialog::Settings);
+            }
             Action::Shortcuts => self.dialog = Some(Dialog::Shortcuts),
             Action::SearchProject => self.search.search_project(&self.explorer, &self.docs),
             Action::OpenHit(i) => {
@@ -292,23 +785,34 @@ impl App {
                     doc.jump = Some(Jump {
                         start: from,
                         end: from + len,
+                        select: true,
+                        focus: true,
                     });
                 }
+                // Picking a suggestion copies its title into the field; keep the query.
                 self.search.restore_query();
             }
         }
+        self.apply_settings(ctx);
     }
 
     fn shortcuts(&self, ctx: &egui::Context) -> Vec<Action> {
+        // More specific shortcuts first (Ctrl+Shift+S before Ctrl+S).
         let table = [
+            (topbar::SC_PALETTE, Action::Palette),
+            (topbar::SC_FIND_FILES, Action::FindInFiles),
             (topbar::SC_SAVE_AS, Action::SaveAs),
             (topbar::SC_OPEN_FOLDER, Action::OpenFolder),
+            (topbar::SC_FIND_PREV, Action::FindPrev),
+            (topbar::SC_FIND_NEXT, Action::FindNext),
             (topbar::SC_SAVE, Action::Save),
             (topbar::SC_NEW, Action::NewFile),
             (topbar::SC_OPEN, Action::OpenFile),
             (topbar::SC_CLOSE, Action::CloseTab),
             (topbar::SC_QUIT, Action::Quit),
             (topbar::SC_FIND, Action::Find),
+            (topbar::SC_REPLACE, Action::Replace),
+            (topbar::SC_SETTINGS, Action::Settings),
         ];
         let mut out = Vec::new();
         ctx.input_mut(|i| {
@@ -320,40 +824,53 @@ impl App {
         });
         out
     }
+}
 
-    // sub-views
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+// ----------------------------------------------------------------- UI pieces
+
+impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut actions: Vec<Action> = Vec::new();
 
         ui.add_space(6.0);
         let header_w = ui.available_width();
-        ui.allocate_ui_with_layout(vec2(header_w, 36.0), Layout::left_to_right(Align::Center), |ui| {
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new("EXPLORER")
-                    .size(11.5)
-                    .strong()
-                    .color(theme::color(&ctx, ColorRole::OnSurfaceVariant)),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(icon_button_standard("folder_open"))
-                    .on_hover_text("Open Folder…")
-                    .clicked()
-                {
-                    actions.push(Action::OpenFolder);
-                }
-                if self.explorer.root.is_some()
-                    && ui
-                        .add(icon_button_standard("refresh"))
-                        .on_hover_text("Refresh")
+        ui.allocate_ui_with_layout(
+            vec2(header_w, 36.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("EXPLORER")
+                        .size(11.5)
+                        .strong()
+                        .color(theme::color(&ctx, ColorRole::OnSurfaceVariant)),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(icon_button_standard("folder_open"))
+                        .on_hover_text("Open Folder…")
                         .clicked()
-                {
-                    self.explorer.refresh();
-                }
-            });
-        });
+                    {
+                        actions.push(Action::OpenFolder);
+                    }
+                    if self.explorer.root.is_some()
+                        && ui
+                            .add(icon_button_standard("refresh"))
+                            .on_hover_text("Refresh")
+                            .clicked()
+                    {
+                        self.explorer.refresh();
+                    }
+                });
+            },
+        );
         ui.add_space(2.0);
 
         if self.explorer.root.is_none() {
@@ -372,28 +889,119 @@ impl App {
                 }
             });
         } else {
+            const ROW_H: f32 = 28.0;
             let current = self.docs.get(self.active).and_then(|d| d.path.clone());
-            egui::ScrollArea::vertical()
+            let mut tree_rect: Option<Rect> = None;
+            let scroll = egui::ScrollArea::vertical()
                 .id_salt("explorer_scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.add(
+                    let r = ui.add(
                         MaterialTreeView::new(&self.explorer.items, &mut self.explorer.state)
-                            .item_height(28.0)
+                            .item_height(ROW_H)
                             .indent_width(14.0)
                             .id_salt("explorer_tree"),
                     );
+                    tree_rect = Some(r.rect);
                 });
             if let Some(clicked) = self.explorer.clicked_file(current.as_deref()) {
                 self.open_path(&clicked);
             } else {
+                // Clicking the already-active file toggled it off; put it back.
                 let active = self.docs.get(self.active).and_then(|d| d.path.clone());
                 self.explorer.select_only(active.as_deref());
+            }
+
+            // Right-click: find the row under the pointer and open a menu.
+            let (secondary, pos) = ui.input(|i| {
+                (
+                    i.pointer.button_clicked(PointerButton::Secondary),
+                    i.pointer.interact_pos(),
+                )
+            });
+            if let (true, Some(p), Some(tr)) = (secondary, pos, tree_rect) {
+                if scroll.inner_rect.contains(p) {
+                    let mut rows = Vec::new();
+                    visible_paths(&self.explorer.items, &self.explorer.state, &mut rows);
+                    let idx = ((p.y - tr.top()) / ROW_H).floor();
+                    let target = (idx >= 0.0)
+                        .then(|| rows.get(idx as usize))
+                        .flatten()
+                        .map(PathBuf::from);
+                    let is_dir = target.as_deref().is_some_and(Path::is_dir);
+                    let is_root = target.is_some() && target.as_ref() == self.explorer.root.as_ref();
+                    self.tree_menu = Some(TreeMenu {
+                        pos: p,
+                        target,
+                        is_dir,
+                        is_root,
+                    });
+                }
             }
         }
 
         for a in actions {
             self.handle(&ctx, a);
+        }
+    }
+
+    fn tree_menu_ui(&mut self, ctx: &egui::Context) {
+        let Some(m) = &self.tree_menu else { return };
+        let (pos, target, is_dir, is_root) = (m.pos, m.target.clone(), m.is_dir, m.is_root);
+        let root = self.explorer.root.clone();
+
+        type E = Option<(&'static str, &'static str, TreeAct)>;
+        let mut spec: Vec<E> = Vec::new();
+        match (&target, is_dir) {
+            (Some(t), true) => {
+                spec.push(Some(("New File…", "note_add", TreeAct::NewFile(t.clone()))));
+                spec.push(Some(("New Folder…", "create_new_folder", TreeAct::NewFolder(t.clone()))));
+                if !is_root {
+                    spec.push(None);
+                    spec.push(Some(("Rename…", "drive_file_rename_outline", TreeAct::Rename(t.clone()))));
+                    spec.push(Some(("Delete…", "delete", TreeAct::Delete(t.clone()))));
+                }
+                spec.push(None);
+                spec.push(Some(("Copy Path", "content_copy", TreeAct::CopyPath(t.clone()))));
+                spec.push(Some(("Copy Relative Path", "content_copy", TreeAct::CopyRelPath(t.clone()))));
+                spec.push(Some(("Refresh", "refresh", TreeAct::Refresh)));
+            }
+            (Some(t), false) => {
+                spec.push(Some(("Open", "file_open", TreeAct::Open(t.clone()))));
+                spec.push(None);
+                spec.push(Some(("Rename…", "drive_file_rename_outline", TreeAct::Rename(t.clone()))));
+                spec.push(Some(("Delete…", "delete", TreeAct::Delete(t.clone()))));
+                spec.push(None);
+                spec.push(Some(("Copy Path", "content_copy", TreeAct::CopyPath(t.clone()))));
+                spec.push(Some(("Copy Relative Path", "content_copy", TreeAct::CopyRelPath(t.clone()))));
+            }
+            (None, _) => {
+                if let Some(r) = root {
+                    spec.push(Some(("New File…", "note_add", TreeAct::NewFile(r.clone()))));
+                    spec.push(Some(("New Folder…", "create_new_folder", TreeAct::NewFolder(r))));
+                    spec.push(None);
+                }
+                spec.push(Some(("Refresh", "refresh", TreeAct::Refresh)));
+            }
+        }
+
+        let mut open = true;
+        let mut menu = MaterialMenu::new(Id::unique("kiria_tree_menu"), &mut open)
+            .anchor_rect(Rect::from_min_size(pos, vec2(1.0, 1.0)));
+        for e in &spec {
+            menu = match e {
+                None => menu.divider(),
+                Some((label, icon, _)) => menu.item(menu_item(*label).leading_icon(*icon)),
+            };
+        }
+        let resp = menu.show(ctx);
+        if let Some(idx) = resp.activated {
+            self.tree_menu = None;
+            if let Some(Some((_, _, act))) = spec.get(idx) {
+                self.handle_tree(ctx, act.clone());
+            }
+        } else if !open {
+            self.tree_menu = None;
         }
     }
 
@@ -428,7 +1036,7 @@ impl App {
             x += w;
 
             let active = i == self.active;
-            let id = Id::unique(("hac_tab", doc.id));
+            let id = Id::unique(("kiria_tab", doc.id));
             let tab = ui.interact(rect, id, Sense::click());
             let close_rect = Rect::from_center_size(
                 egui::pos2(rect.right() - 16.0, rect.center().y),
@@ -499,6 +1107,247 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------- find & replace
+
+    fn close_find(&mut self) {
+        self.find.open = false;
+        self.focus_editor = true;
+        if let (Some((s, e)), Some(doc)) = (self.find.current_range(), self.docs.get_mut(self.active)) {
+            doc.jump = Some(Jump {
+                start: s,
+                end: e,
+                select: true,
+                focus: true,
+            });
+        }
+    }
+
+    fn do_replace(&mut self) {
+        let Some(doc) = self.docs.get_mut(self.active) else { return };
+        let Some(cur) = self.find.current else { return };
+        let Some(&(start, _)) = self.find.chars.get(cur) else { return };
+        let Some(new_text) = self.find.replace_current(&doc.text) else { return };
+        doc.text = new_text;
+        doc.touch();
+        let caret = doc.cursor_char;
+        self.find.refresh(&doc.text, caret);
+        // Continue after the text we just inserted.
+        let after = start + self.find.replacement.chars().count();
+        self.find.current = if self.find.chars.is_empty() {
+            None
+        } else {
+            Some(self.find.chars.iter().position(|(s, _)| *s >= after).unwrap_or(0))
+        };
+        if let Some((s, e)) = self.find.current_range() {
+            doc.jump = Some(Jump {
+                start: s,
+                end: e,
+                select: false,
+                focus: false,
+            });
+        }
+    }
+
+    fn do_replace_all(&mut self) {
+        let Some(doc) = self.docs.get_mut(self.active) else { return };
+        if self.find.bytes.is_empty() {
+            return;
+        }
+        let (text, n) = self.find.replace_all(&doc.text);
+        doc.text = text;
+        doc.touch();
+        self.say(format!("Replaced {n} occurrence{}", if n == 1 { "" } else { "s" }));
+    }
+
+    fn find_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let c = |role| theme::color(&ctx, role);
+        let (mut next, mut prev, mut close, mut replace, mut replace_all) =
+            (false, false, false, false, false);
+        let find_id = Id::unique("kiria_find_query");
+        let repl_id = Id::unique("kiria_find_replace");
+
+        egui::Frame::new()
+            .fill(c(ColorRole::SurfaceContainerLow))
+            .stroke(egui::Stroke::new(1.0, c(ColorRole::OutlineVariant)))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let icon = if self.find.show_replace { "expand_more" } else { "chevron_right" };
+                    if ui
+                        .add(icon_button_standard(icon).size(egui_material3::IconButtonSize::ExtraSmall))
+                        .on_hover_text("Toggle replace")
+                        .clicked()
+                    {
+                        self.find.show_replace = !self.find.show_replace;
+                    }
+
+                    let q = ui.add(
+                        egui::TextEdit::singleline(&mut self.find.query)
+                            .id(find_id)
+                            .hint_text("Find")
+                            .desired_width(260.0)
+                            .margin(Margin::symmetric(8, 5)),
+                    );
+                    if self.find.focus_query {
+                        q.request_focus();
+                        self.find.focus_query = false;
+                    }
+                    if q.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        if ui.input(|i| i.modifiers.shift) {
+                            prev = true;
+                        } else {
+                            next = true;
+                        }
+                        q.request_focus();
+                    }
+                    if q.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                        close = true;
+                    }
+
+                    let count = if self.find.query.is_empty() {
+                        String::new()
+                    } else if self.find.chars.is_empty() {
+                        "No results".to_owned()
+                    } else {
+                        format!("{} of {}", self.find.current.map_or(0, |c| c + 1), self.find.chars.len())
+                    };
+                    ui.add_sized(
+                        [78.0, 24.0],
+                        egui::Label::new(RichText::new(count).size(12.5).color(
+                            if self.find.chars.is_empty() && !self.find.query.is_empty() {
+                                c(ColorRole::Error)
+                            } else {
+                                c(ColorRole::OnSurfaceVariant)
+                            },
+                        )),
+                    );
+
+                    let toggle = |ui: &mut egui::Ui, on: &mut bool, label: &str, tip: &str| {
+                        let b = egui::Button::new(RichText::new(label).strong().size(13.0))
+                            .selected(*on)
+                            .min_size(vec2(30.0, 26.0));
+                        if ui.add(b).on_hover_text(tip).clicked() {
+                            *on = !*on;
+                        }
+                    };
+                    toggle(ui, &mut self.find.case_sensitive, "Aa", "Match case");
+                    toggle(ui, &mut self.find.whole_word, "W", "Whole word");
+
+                    let small = egui_material3::IconButtonSize::ExtraSmall;
+                    if ui
+                        .add(icon_button_standard("keyboard_arrow_up").size(small))
+                        .on_hover_text("Previous match (Shift+Enter)")
+                        .clicked()
+                    {
+                        prev = true;
+                    }
+                    if ui
+                        .add(icon_button_standard("keyboard_arrow_down").size(small))
+                        .on_hover_text("Next match (Enter)")
+                        .clicked()
+                    {
+                        next = true;
+                    }
+                    if ui
+                        .add(icon_button_standard("close").size(small))
+                        .on_hover_text("Close (Esc)")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+
+                if self.find.show_replace {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add_space(53.0);
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut self.find.replacement)
+                                .id(repl_id)
+                                .hint_text("Replace with")
+                                .desired_width(260.0)
+                                .margin(Margin::symmetric(8, 5)),
+                        );
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            replace = true;
+                            r.request_focus();
+                        }
+                        if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+                            close = true;
+                        }
+                        if ui.add(egui::Button::new("Replace")).clicked() {
+                            replace = true;
+                        }
+                        if ui.add(egui::Button::new("Replace All")).clicked() {
+                            replace_all = true;
+                        }
+                    });
+                }
+            });
+
+        if next {
+            self.find_step(true, false);
+        }
+        if prev {
+            self.find_step(false, false);
+        }
+        if replace {
+            self.do_replace();
+        }
+        if replace_all {
+            self.do_replace_all();
+        }
+        if close {
+            self.close_find();
+        }
+    }
+
+    // ------------------------------------------------------------ status bar
+
+    fn status_bar(&self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let muted = theme::color(&ctx, ColorRole::OnSurfaceVariant);
+        let strong = theme::color(&ctx, ColorRole::OnSurface);
+        let txt = |s: String, col: Color32| RichText::new(s).size(12.5).color(col);
+
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.0;
+            ui.add_space(10.0);
+            let Some(doc) = self.docs.get(self.active) else {
+                ui.label(txt("Ready".into(), muted));
+                return;
+            };
+            let (line, col, sel, lines) = self.cursor_info;
+            let mut pos = format!("Ln {line}, Col {col}");
+            if sel > 0 {
+                pos.push_str(&format!("  ({sel} selected)"));
+            }
+            ui.label(txt(pos, strong));
+            ui.label(txt(format!("{lines} lines"), muted));
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(6.0);
+                if doc.dirty {
+                    ui.label(txt("● Unsaved".into(), theme::color(&ctx, ColorRole::Primary)));
+                } else if doc.path.is_some() {
+                    ui.label(txt(format!("{} Saved", material_symbol_text("check")), muted));
+                }
+                ui.label(txt("UTF-8".into(), muted));
+                ui.label(txt(if doc.crlf { "CRLF" } else { "LF" }.into(), muted));
+                let lang = if self.settings.syntax_highlighting { doc.lang } else { crate::highlight::Lang::None };
+                ui.label(txt(lang.name().into(), strong));
+                ui.label(txt(
+                    format!("Autosave {}", if self.settings.autosave { "on" } else { "off" }),
+                    muted,
+                ));
+            });
+        });
+    }
+
     fn welcome(&mut self, ui: &mut egui::Ui) -> Vec<Action> {
         let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
@@ -510,15 +1359,15 @@ impl App {
         );
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space((rect.height() * 0.28).max(20.0));
+                ui.add_space((rect.height() * 0.24).max(20.0));
                 ui.add(
                     egui::Image::new(egui::include_image!("../assets/logo.svg"))
-                        .fit_to_exact_size(vec2(88.0, 88.0)),
+                        .fit_to_exact_size(vec2(96.0, 96.0)),
                 );
                 ui.add_space(12.0);
                 ui.label(
                     RichText::new("Kiria")
-                        .size(30.0)
+                        .size(32.0)
                         .strong()
                         .color(theme::color(&ctx, ColorRole::Primary)),
                 );
@@ -539,37 +1388,418 @@ impl App {
                         actions.push(Action::OpenFolder);
                     }
                 });
+                ui.add_space(14.0);
+                ui.label(
+                    RichText::new("Press Ctrl+Shift+P for the command palette")
+                        .color(theme::color(&ctx, ColorRole::OnSurfaceVariant)),
+                );
             });
         });
         actions
     }
 
-    fn dialogs(&mut self, ctx: &egui::Context) {
-        let Some(dialog) = &self.dialog else { return };
+    fn toast_ui(&mut self, ctx: &egui::Context) {
+        let Some((msg, since)) = &self.toast else { return };
+        let age = since.elapsed();
+        if age > Duration::from_millis(3200) {
+            self.toast = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(200));
+        egui::Area::new(Id::unique("kiria_toast"))
+            .order(Order::Tooltip)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -44.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::color(ctx, ColorRole::InverseSurface))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(msg.as_str())
+                                .color(theme::color(ctx, ColorRole::InverseOnSurface)),
+                        );
+                    });
+            });
+    }
+}
+
+// ------------------------------------------------------------------- dialogs
+
+const PRESETS: &[(&str, [u8; 3])] = &[
+    ("Kiria red", storage::DEFAULT_SEED),
+    ("Sakura", [0xE9, 0x6A, 0x9B]),
+    ("Orange", [0xF5, 0x7C, 0x00]),
+    ("Gold", [0xF9, 0xA8, 0x25]),
+    ("Green", [0x43, 0xA0, 0x47]),
+    ("Teal", [0x00, 0x89, 0x7B]),
+    ("Blue", [0x1E, 0x88, 0xE5]),
+    ("Indigo", [0x5C, 0x6B, 0xC0]),
+    ("Purple", [0x8E, 0x24, 0xAA]),
+];
+
+fn settings_ui(ui: &mut egui::Ui, s: &mut Settings, tab: &mut SettingsTab) {
+    let ctx = ui.ctx().clone();
+    let c = |role| theme::color(&ctx, role);
+    let height = 430.0;
+    ui.set_min_size(vec2(780.0, height));
+    // The dialog surface and the default slider track share a colour.
+    {
+        let v = ui.visuals_mut();
+        v.widgets.inactive.bg_fill = c(ColorRole::SurfaceContainerHighest);
+        v.widgets.inactive.weak_bg_fill = c(ColorRole::SurfaceContainerHighest);
+        v.widgets.hovered.bg_fill = c(ColorRole::OutlineVariant);
+        v.selection.bg_fill = c(ColorRole::Primary);
+        v.selection.stroke.color = c(ColorRole::OnPrimary);
+        ui.spacing_mut().slider_width = 240.0;
+    }
+
+    ui.horizontal_top(|ui| {
+        // Side tabs.
+        ui.vertical(|ui| {
+            ui.set_width(170.0);
+            for (t, icon, label) in [
+                (SettingsTab::Appearance, "palette", "Appearance"),
+                (SettingsTab::Editor, "code", "Editor"),
+                (SettingsTab::Files, "save", "Files & Recovery"),
+                (SettingsTab::About, "info", "About"),
+            ] {
+                let (rect, resp) = ui.allocate_exact_size(vec2(170.0, 42.0), Sense::click());
+                if *tab == t {
+                    ui.painter()
+                        .rect_filled(rect, 21.0, c(ColorRole::PrimaryContainer).gamma_multiply(0.6));
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 21.0, c(ColorRole::SurfaceContainerHighest));
+                }
+                ui.painter().text(
+                    rect.left_center() + vec2(16.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    material_symbol_text(icon),
+                    FontId::proportional(20.0),
+                    c(ColorRole::OnSurface),
+                );
+                ui.painter().text(
+                    rect.left_center() + vec2(48.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(14.5),
+                    c(ColorRole::OnSurface),
+                );
+                if resp.clicked() {
+                    *tab = t;
+                }
+            }
+        });
+
+        // Divider.
+        let (div, _) = ui.allocate_exact_size(vec2(1.0, height), Sense::hover());
+        ui.painter().rect_filled(div, 0.0, c(ColorRole::OutlineVariant));
+        ui.add_space(14.0);
+
+        // Page.
+        ui.vertical(|ui| {
+            ui.set_min_width(540.0);
+            egui::ScrollArea::vertical()
+                .id_salt("settings_page")
+                .max_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| match *tab {
+                    SettingsTab::Appearance => appearance_page(ui, s),
+                    SettingsTab::Editor => {
+                        section(ui, "Font size");
+                        ui.add(
+                            egui::Slider::new(&mut s.font_size, 10.0..=28.0)
+                                .step_by(0.5)
+                                .trailing_fill(true)
+                                .suffix(" px"),
+                        );
+                        ui.add_space(18.0);
+                        section(ui, "Code");
+                        ui.add(
+                            egui_material3::switch(&mut s.syntax_highlighting)
+                                .text("Syntax highlighting"),
+                        );
+                        hint(ui, "HTML, Python, CSS, JavaScript and JSON. Colours follow your accent colour.");
+                        ui.add_space(14.0);
+                        section(ui, "Startup");
+                        ui.add(
+                            egui_material3::switch(&mut s.restore_session)
+                                .text("Restore folder, open files and window"),
+                        );
+                    }
+                    SettingsTab::Files => {
+                        section(ui, "Autosave");
+                        ui.add(egui_material3::switch(&mut s.autosave).text("Save files automatically"));
+                        ui.add_space(8.0);
+                        ui.add_enabled_ui(s.autosave, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut s.autosave_delay_secs, 1.0..=30.0)
+                                    .step_by(1.0)
+                                    .trailing_fill(true)
+                                    .suffix(" s after your last edit"),
+                            );
+                        });
+                        hint(ui, "Only files that already have a path are written. Untitled files are never written without asking.");
+                        ui.add_space(18.0);
+                        section(ui, "Crash recovery");
+                        hint(ui, "Unsaved changes are snapshotted in the background. If Kiria closes unexpectedly you are offered to restore them on the next start.");
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(storage::config_dir().display().to_string())
+                                .monospace()
+                                .size(12.0)
+                                .color(c(ColorRole::OnSurfaceVariant)),
+                        );
+                    }
+                    SettingsTab::About => {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(36.0);
+                            ui.add(
+                                egui::Image::new(egui::include_image!("../assets/logo.svg"))
+                                    .fit_to_exact_size(vec2(110.0, 110.0)),
+                            );
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("Kiria")
+                                    .size(34.0)
+                                    .strong()
+                                    .color(c(ColorRole::Primary)),
+                            );
+                            ui.label(
+                                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                                    .color(c(ColorRole::OnSurfaceVariant)),
+                            );
+                            ui.add_space(20.0);
+                            ui.label(RichText::new("made by Kwaita :3 thxx MalikHw for help :D").size(15.5));
+                        });
+                    }
+                });
+        });
+    });
+}
+
+/// A small saturation/brightness square plus a hue bar.
+fn hsv_picker(ui: &mut egui::Ui, hsva: &mut egui::ecolor::Hsva) -> bool {
+    use egui::epaint::Mesh;
+    let mut changed = false;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 10.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(230.0, 140.0), Sense::click_and_drag());
+        if resp.dragged() || resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                hsva.s = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                hsva.v = 1.0 - ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                changed = true;
+            }
+        }
+        let hue = Color32::from(egui::ecolor::Hsva::new(hsva.h, 1.0, 1.0, 1.0));
+        let quad = |mesh: &mut Mesh, r: Rect, tl: Color32, tr: Color32, br: Color32, bl: Color32| {
+            let i = mesh.vertices.len() as u32;
+            mesh.colored_vertex(r.left_top(), tl);
+            mesh.colored_vertex(r.right_top(), tr);
+            mesh.colored_vertex(r.right_bottom(), br);
+            mesh.colored_vertex(r.left_bottom(), bl);
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i, i + 2, i + 3);
+        };
+        let mut m = Mesh::default();
+        quad(&mut m, rect, Color32::WHITE, hue, hue, Color32::WHITE);
+        quad(&mut m, rect, Color32::TRANSPARENT, Color32::TRANSPARENT, Color32::BLACK, Color32::BLACK);
+        ui.painter().add(egui::Shape::mesh(m));
+        let outline = theme::color(ui.ctx(), ColorRole::Outline);
+        ui.painter()
+            .rect_stroke(rect, 4.0, egui::Stroke::new(1.0, outline), egui::StrokeKind::Inside);
+        let knob = egui::pos2(
+            rect.left() + hsva.s * rect.width(),
+            rect.top() + (1.0 - hsva.v) * rect.height(),
+        );
+        ui.painter().circle_stroke(knob, 7.0, egui::Stroke::new(3.0, Color32::BLACK));
+        ui.painter().circle_stroke(knob, 7.0, egui::Stroke::new(1.5, Color32::WHITE));
+
+        let (bar, resp) = ui.allocate_exact_size(vec2(230.0, 16.0), Sense::click_and_drag());
+        if resp.dragged() || resp.clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                hsva.h = ((p.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+                changed = true;
+            }
+        }
+        let mut m = Mesh::default();
+        let steps = 6;
+        for k in 0..steps {
+            let (a, b) = (k as f32 / steps as f32, (k + 1) as f32 / steps as f32);
+            let seg = Rect::from_min_max(
+                egui::pos2(bar.left() + a * bar.width(), bar.top()),
+                egui::pos2(bar.left() + b * bar.width(), bar.bottom()),
+            );
+            let ca = Color32::from(egui::ecolor::Hsva::new(a, 1.0, 1.0, 1.0));
+            let cb = Color32::from(egui::ecolor::Hsva::new(b.min(0.9999), 1.0, 1.0, 1.0));
+            quad(&mut m, seg, ca, cb, cb, ca);
+        }
+        ui.painter().add(egui::Shape::mesh(m));
+        ui.painter()
+            .rect_stroke(bar, 4.0, egui::Stroke::new(1.0, outline), egui::StrokeKind::Inside);
+        let x = bar.left() + hsva.h * bar.width();
+        ui.painter().circle_stroke(
+            egui::pos2(x, bar.center().y),
+            8.0,
+            egui::Stroke::new(2.5, Color32::WHITE),
+        );
+    });
+    changed
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title).strong().size(15.0));
+    ui.add_space(6.0);
+}
+
+fn hint(ui: &mut egui::Ui, text: &str) {
+    let col = theme::color(ui.ctx(), ColorRole::OnSurfaceVariant);
+    ui.add_space(4.0);
+    ui.label(RichText::new(text).size(12.5).color(col));
+}
+
+fn appearance_page(ui: &mut egui::Ui, s: &mut Settings) {
+    let ctx = ui.ctx().clone();
+    section(ui, "Mode");
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut s.dark, true, "  Dark  ");
+        ui.selectable_value(&mut s.dark, false, "  Light  ");
+    });
+    ui.add_space(18.0);
+
+    section(ui, "Accent colour");
+    hint(ui, "Every Material 3 colour (surfaces, containers, text, code colours) is generated from this one colour.");
+    ui.add_space(8.0);
+
+    ui.horizontal_wrapped(|ui| {
+        for (name, rgb) in PRESETS {
+            let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+            ui.painter().circle_filled(rect.center(), 12.0, col);
+            if s.seed == *rgb {
+                ui.painter().circle_stroke(
+                    rect.center(),
+                    14.5,
+                    egui::Stroke::new(2.0, theme::color(&ctx, ColorRole::OnSurface)),
+                );
+            }
+            if resp.on_hover_text(*name).clicked() {
+                s.seed = *rgb;
+            }
+        }
+    });
+    ui.add_space(10.0);
+
+    // Picker state: (seed it was made from, picker colour, hex text).
+    let state_id = Id::unique("kiria_accent_picker");
+    let hex_of = |c: [u8; 3]| format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+    let hsva_of = |c: [u8; 3]| egui::ecolor::Hsva::from(Color32::from_rgb(c[0], c[1], c[2]));
+    let mut st: ([u8; 3], egui::ecolor::Hsva, String) = ui
+        .data_mut(|d| d.get_temp(state_id))
+        .unwrap_or_else(|| (s.seed, hsva_of(s.seed), hex_of(s.seed)));
+    if st.0 != s.seed {
+        // Changed from outside the picker (a preset or Reset).
+        st = (s.seed, hsva_of(s.seed), hex_of(s.seed));
+    }
+    ui.horizontal_top(|ui| {
+        if hsv_picker(ui, &mut st.1) {
+            let c = Color32::from(st.1);
+            s.seed = [c.r(), c.g(), c.b()];
+            st.0 = s.seed;
+            st.2 = hex_of(s.seed);
+        }
+        ui.add_space(12.0);
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Hex").size(12.5));
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut st.2)
+                    .desired_width(96.0)
+                    .font(FontId::monospace(14.0)),
+            );
+            if r.changed() {
+                let t = st.2.trim().trim_start_matches('#');
+                if t.len() == 6 {
+                    if let Ok(v) = u32::from_str_radix(t, 16) {
+                        s.seed = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+                        st.0 = s.seed;
+                        st.1 = hsva_of(s.seed);
+                    }
+                }
+            }
+            ui.add_space(10.0);
+            if ui.button("Reset to Kiria red").clicked() {
+                s.seed = storage::DEFAULT_SEED;
+            }
+        });
+    });
+    ui.data_mut(|d| d.insert_temp(state_id, st));
+    ui.add_space(12.0);
+
+    section(ui, "Generated palette");
+    ui.horizontal(|ui| {
+        for (role, name) in [
+            (ColorRole::Primary, "Primary"),
+            (ColorRole::PrimaryContainer, "Primary container"),
+            (ColorRole::Secondary, "Secondary"),
+            (ColorRole::Tertiary, "Tertiary"),
+            (ColorRole::SurfaceContainerHigh, "Surface"),
+            (ColorRole::OnSurface, "Text"),
+        ] {
+            let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 28.0), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 8.0, theme::color(&ctx, role));
+            ui.painter().rect_stroke(
+                rect,
+                8.0,
+                egui::Stroke::new(1.0, theme::color(&ctx, ColorRole::Outline)),
+                egui::StrokeKind::Inside,
+            );
+            resp.on_hover_text(name);
+        }
+    });
+}
+
+impl App {
+    fn show_dialog(&mut self, ctx: &egui::Context, dialog: Dialog) -> Option<Dialog> {
         let mut open = true;
         match dialog {
-            Dialog::About => {
-                let r = MaterialDialog::new(Id::unique("dlg_about"), "About Kiria", &mut open)
-                    .icon("info")
-                    .supporting_text(format!(
-                        "Kiria {}\nA small code editor built with Rust, egui and Material 3.",
-                        env!("CARGO_PKG_VERSION")
-                    ))
+            Dialog::Settings => {
+                let before = self.settings.clone();
+                let settings = &mut self.settings;
+                let tab = &mut self.settings_tab;
+                let r = MaterialDialog::new(Id::unique("dlg_settings"), "Settings", &mut open)
+                    .min_width(800.0)
+                    .max_width(860.0)
+                    .scrollable(false)
+                    .content(|ui, _| settings_ui(ui, settings, tab))
                     .text_action("Close", || {})
                     .show(ctx);
+                if self.settings != before {
+                    self.apply_settings(ctx);
+                }
                 if r.closed() {
-                    self.dialog = None;
+                    self.persist(true);
+                    None
+                } else {
+                    Some(Dialog::Settings)
                 }
             }
             Dialog::Shortcuts => {
                 let rows: Vec<(&str, egui::KeyboardShortcut)> = vec![
+                    ("Command palette", topbar::SC_PALETTE),
                     ("New file", topbar::SC_NEW),
                     ("Open file", topbar::SC_OPEN),
                     ("Open folder", topbar::SC_OPEN_FOLDER),
                     ("Save", topbar::SC_SAVE),
                     ("Save as", topbar::SC_SAVE_AS),
                     ("Close file", topbar::SC_CLOSE),
-                    ("Search", topbar::SC_FIND),
+                    ("Find in file", topbar::SC_FIND),
+                    ("Replace in file", topbar::SC_REPLACE),
+                    ("Find in files", topbar::SC_FIND_FILES),
+                    ("Settings", topbar::SC_SETTINGS),
                     ("Quit", topbar::SC_QUIT),
                 ];
                 let r = MaterialDialog::new(Id::unique("dlg_keys"), "Keyboard shortcuts", &mut open)
@@ -589,11 +1819,12 @@ impl App {
                     .text_action("Close", || {})
                     .show(ctx);
                 if r.closed() {
-                    self.dialog = None;
+                    None
+                } else {
+                    Some(Dialog::Shortcuts)
                 }
             }
             Dialog::ConfirmClose(doc_id) => {
-                let doc_id = *doc_id;
                 let name = self
                     .docs
                     .iter()
@@ -607,7 +1838,6 @@ impl App {
                     .filled_action("Save", || {})
                     .show(ctx);
                 if let Some(reason) = r.close_reason {
-                    self.dialog = None;
                     let idx = self.docs.iter().position(|d| d.id == doc_id);
                     match (reason, idx) {
                         (DialogCloseReason::Action(1), Some(i)) => self.close_doc(i),
@@ -618,6 +1848,9 @@ impl App {
                         }
                         _ => {}
                     }
+                    None
+                } else {
+                    Some(Dialog::ConfirmClose(doc_id))
                 }
             }
             Dialog::ConfirmQuit => {
@@ -632,59 +1865,169 @@ impl App {
                     .destructive_action("Quit without saving", || {})
                     .show(ctx);
                 if let Some(reason) = r.close_reason {
-                    self.dialog = None;
                     if reason == DialogCloseReason::Action(1) {
                         self.allow_quit = true;
+                        storage::recovery_clear_all();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
+                    None
+                } else {
+                    Some(Dialog::ConfirmQuit)
+                }
+            }
+            Dialog::ConfirmDelete(path) => {
+                let what = if path.is_dir() { "folder and everything in it" } else { "file" };
+                let r = MaterialDialog::new(Id::unique("dlg_delete"), "Delete permanently?", &mut open)
+                    .icon("delete")
+                    .supporting_text(format!(
+                        "“{}” (a {what}) will be deleted from disk. This cannot be undone.",
+                        display_name(&path)
+                    ))
+                    .text_action("Cancel", || {})
+                    .destructive_action("Delete", || {})
+                    .show(ctx);
+                if let Some(reason) = r.close_reason {
+                    if reason == DialogCloseReason::Action(1) {
+                        match self.delete_entry(&path) {
+                            Ok(()) => self.say(format!("Deleted {}", display_name(&path))),
+                            Err(e) => self.say(format!("Could not delete: {e}")),
+                        }
+                    }
+                    None
+                } else {
+                    Some(Dialog::ConfirmDelete(path))
+                }
+            }
+            Dialog::Prompt(mut p) => {
+                let title = match p.kind {
+                    PromptKind::NewFile => "New file",
+                    PromptKind::NewFolder => "New folder",
+                    PromptKind::Rename => "Rename",
+                };
+                let confirm = if p.kind == PromptKind::Rename { "Rename" } else { "Create" };
+                let mut submit = false;
+                let mut input = std::mem::take(&mut p.input);
+                let mut fresh = p.fresh;
+                let where_ = match (&p.kind, &p.target) {
+                    (PromptKind::Rename, Some(t)) => format!("Rename “{}” to:", display_name(t)),
+                    _ => format!("In “{}”:", display_name(&p.dir)),
+                };
+                let r = MaterialDialog::new(Id::unique("dlg_prompt"), title, &mut open)
+                    .content(|ui, _| {
+                        ui.label(&where_);
+                        ui.add_space(8.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut input)
+                                .hint_text("Name")
+                                .desired_width(360.0)
+                                .margin(Margin::symmetric(8, 6)),
+                        );
+                        if fresh {
+                            resp.request_focus();
+                            fresh = false;
+                        }
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            submit = true;
+                        }
+                    })
+                    .text_action("Cancel", || {})
+                    .filled_action(confirm, || {})
+                    .show(ctx);
+                p.input = input;
+                p.fresh = fresh;
+                let confirmed = matches!(r.close_reason, Some(DialogCloseReason::Action(1)));
+                if submit || confirmed {
+                    let result = match p.kind {
+                        PromptKind::Rename => match &p.target {
+                            Some(t) => self.rename_entry(t, &p.input),
+                            None => Ok(()),
+                        },
+                        kind => self.create_entry(kind, &p.dir, &p.input),
+                    };
+                    match result {
+                        Ok(()) => None,
+                        Err(e) => {
+                            self.say(e);
+                            Some(Dialog::Prompt(p))
+                        }
+                    }
+                } else if r.close_reason.is_some() {
+                    None
+                } else {
+                    Some(Dialog::Prompt(p))
+                }
+            }
+            Dialog::Recover => {
+                let names: Vec<String> = self
+                    .recovered
+                    .iter()
+                    .map(|r| match &r.path {
+                        Some(p) => display_name(Path::new(p)),
+                        None => r.untitled_name.clone(),
+                    })
+                    .collect();
+                let r = MaterialDialog::new(Id::unique("dlg_recover"), "Recover unsaved work?", &mut open)
+                    .icon("history")
+                    .dismiss_on_scrim(false)
+                    .dismiss_on_escape(false)
+                    .content(|ui, _| {
+                        ui.label("Kiria did not close properly last time. These files had unsaved changes:");
+                        ui.add_space(8.0);
+                        for n in names.iter().take(8) {
+                            ui.label(RichText::new(format!("•  {n}")).strong());
+                        }
+                        if names.len() > 8 {
+                            ui.label(format!("…and {} more", names.len() - 8));
+                        }
+                    })
+                    .text_action("Discard", || {})
+                    .filled_action("Restore", || {})
+                    .show(ctx);
+                match r.close_reason {
+                    Some(DialogCloseReason::Action(1)) => {
+                        self.restore_recovered();
+                        None
+                    }
+                    Some(DialogCloseReason::Action(0)) => {
+                        self.recovered.clear();
+                        storage::recovery_clear_all();
+                        None
+                    }
+                    _ => Some(Dialog::Recover),
                 }
             }
         }
     }
-
-    fn toast_ui(&mut self, ctx: &egui::Context) {
-        let Some((msg, since)) = &self.toast else { return };
-        let age = since.elapsed();
-        if age > Duration::from_millis(3200) {
-            self.toast = None;
-            return;
-        }
-        ctx.request_repaint_after(Duration::from_millis(200));
-        egui::Area::new(Id::unique("hac_toast"))
-            .order(Order::Tooltip)
-            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -28.0))
-            .interactable(false)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(theme::color(ctx, ColorRole::InverseSurface))
-                    .corner_radius(8)
-                    .inner_margin(Margin::symmetric(16, 10))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(msg.as_str())
-                                .color(theme::color(ctx, ColorRole::InverseOnSurface)),
-                        );
-                    });
-            });
-    }
 }
 
-fn display_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
-}
+// ------------------------------------------------------------------ main loop
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
-        if ctx.input(|i| i.viewport().close_requested()) && self.has_unsaved() && !self.allow_quit
-        {
+        // Remember the window geometry for the next start.
+        let (inner, outer, maximized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.outer_rect, v.maximized.unwrap_or(false))
+        });
+        self.window.maximized = maximized;
+        if !maximized {
+            if let Some(r) = inner {
+                self.window.size = [r.width(), r.height()];
+            }
+            if let Some(o) = outer {
+                self.window.pos = Some([o.min.x, o.min.y]);
+            }
+        }
+
+        // Window close button / Alt+F4 with unsaved work.
+        if ctx.input(|i| i.viewport().close_requested()) && self.has_unsaved() && !self.allow_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::ConfirmQuit);
         }
-        
+
+        // Window title follows the active document.
         let title = match self.docs.get(self.active) {
             Some(d) => format!("{}{} — Kiria", if d.dirty { "● " } else { "" }, d.name()),
             None => "Kiria".to_owned(),
@@ -695,21 +2038,57 @@ impl eframe::App for App {
         }
 
         let mut actions: Vec<Action> = Vec::new();
-        if self.dialog.is_none() {
+        if self.dialog.is_none() && self.palette.is_none() {
             actions.extend(self.shortcuts(&ctx));
+            if self.find.open
+                && self.tree_menu.is_none()
+                && ctx.input(|i| i.key_pressed(Key::Escape))
+            {
+                self.close_find();
+            }
         }
 
+        // Top bar.
         self.search.refresh(&self.explorer, &self.docs);
-        egui::Panel::top("hac_topbar")
+        egui::Panel::top("kiria_topbar")
             .frame(topbar::frame(&ctx))
             .show(ui, |ui| {
-                topbar::show(ui, &mut self.open_menu, &mut self.search, self.dark, &mut actions);
+                topbar::show(
+                    ui,
+                    &mut self.open_menu,
+                    &mut self.search,
+                    self.settings.dark,
+                    &mut actions,
+                );
             });
+
+        // Palette.
+        if let Some(st) = &mut self.palette {
+            match palette::show(&ctx, st, &self.palette_cmds) {
+                palette::Outcome::Open => {}
+                palette::Outcome::Close => self.palette = None,
+                palette::Outcome::Run(a) => {
+                    self.palette = None;
+                    actions.push(a);
+                }
+            }
+        }
         for a in actions {
             self.handle(&ctx, a);
         }
 
-        egui::Panel::left("hac_explorer")
+        // Status bar.
+        egui::Panel::bottom("kiria_status")
+            .exact_size(26.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::color(&ctx, ColorRole::SurfaceContainer))
+                    .stroke(egui::Stroke::new(1.0, theme::color(&ctx, ColorRole::OutlineVariant))),
+            )
+            .show(ui, |ui| self.status_bar(ui));
+
+        // Explorer on the left.
+        egui::Panel::left("kiria_explorer")
             .resizable(true)
             .default_size(270.0)
             .size_range(170.0..=560.0)
@@ -719,7 +2098,9 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(4, 0)),
             )
             .show(ui, |ui| self.sidebar(ui));
+        self.tree_menu_ui(&ctx);
 
+        // Editor in the middle.
         let mut late: Vec<Action> = Vec::new();
         egui::CentralPanel::no_frame().show(ui, |ui| {
             if self.docs.is_empty() {
@@ -727,20 +2108,57 @@ impl eframe::App for App {
                 return;
             }
             self.tab_strip(ui);
-            let cmd = self.pending_cmd.take();
-            let focus = std::mem::take(&mut self.focus_editor);
+
             if let Some(doc) = self.docs.get_mut(self.active) {
-                let out = editor::show(ui, doc, cmd, focus);
-                if out.changed {
-                    doc.dirty = true;
+                let (_, new_search) = self.find.refresh(&doc.text, doc.cursor_char);
+                if new_search {
+                    if let Some((s, e)) = self.find.current_range() {
+                        doc.jump = Some(Jump {
+                            start: s,
+                            end: e,
+                            select: false,
+                            focus: false,
+                        });
+                    }
                 }
+            }
+            if self.find.open {
+                self.find_bar(ui);
+            }
+
+            let cmd = self.pending_cmd.take();
+            let focus = std::mem::take(&mut self.focus_editor)
+                && !(self.find.open && self.find.focus_query);
+            let params = editor::Params {
+                font_size: self.settings.font_size,
+                highlight: self.settings.syntax_highlighting,
+                dark: self.settings.dark,
+                matches: if self.find.open { &self.find.chars } else { &[] },
+                current_match: self.find.current,
+            };
+            if let Some(doc) = self.docs.get_mut(self.active) {
+                let out = editor::show(ui, doc, &params, cmd, focus);
+                if out.changed {
+                    doc.touch();
+                }
+                self.cursor_info = (out.line, out.col, out.selected, out.lines);
             }
         });
         for a in late {
             self.handle(&ctx, a);
         }
 
-        self.dialogs(&ctx);
+        if let Some(d) = self.dialog.take() {
+            self.dialog = self.show_dialog(&ctx, d);
+        }
         self.toast_ui(&ctx);
+
+        self.background_work();
+        self.persist(false);
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist(true);
     }
 }

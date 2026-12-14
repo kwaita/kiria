@@ -1,15 +1,20 @@
+//! Material 3 theme for Kiria. The seed colour is red; every other
+//! colour role is generated from it.
+
 use eframe::egui::{self, Color32, Stroke};
 use egui_material3::{color::Variant, fonts, ColorRole, MaterialTheme};
 
-pub const SEED_RED: Color32 = Color32::from_rgb(0xD3, 0x2F, 0x2F);
 
-pub fn install(ctx: &egui::Context, dark: bool) {
+/// Installs Roboto + Material Symbols, then applies the theme.
+pub fn install(ctx: &egui::Context, dark: bool, seed: [u8; 3]) {
     fonts::install(ctx);
-    apply(ctx, dark);
+    apply(ctx, dark, seed);
 }
 
-pub fn apply(ctx: &egui::Context, dark: bool) {
-    let theme = MaterialTheme::from_seed(SEED_RED, Variant::Vibrant, dark, 0.0);
+/// Builds the Material theme from the seed colour and maps it onto egui's visuals.
+pub fn apply(ctx: &egui::Context, dark: bool, seed: [u8; 3]) {
+    let seed = Color32::from_rgb(seed[0], seed[1], seed[2]);
+    let theme = MaterialTheme::from_seed(seed, Variant::Vibrant, dark, 0.0);
     let c = |role: ColorRole| theme.color(role);
 
     let mut v = if dark {
@@ -45,6 +50,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     ctx.set_visuals(v);
 }
 
+/// Colour of a Material role in the active theme.
 pub fn color(ctx: &egui::Context, role: ColorRole) -> Color32 {
     MaterialTheme::of(ctx).color(role)
 }

@@ -1,0 +1,185 @@
+//! Everything Kiria keeps on disk besides your own files:
+//! settings, the last session, and crash-recovery snapshots.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_SEED: [u8; 3] = [0xD3, 0x2F, 0x2F];
+
+pub fn config_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Kiria")
+}
+
+fn write_atomic(path: &Path, data: &[u8]) {
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    if fs::write(&tmp, data).is_ok() {
+        let _ = fs::rename(&tmp, path);
+    }
+}
+
+// ------------------------------------------------------------------ settings
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Settings {
+    pub dark: bool,
+    /// Seed colour all Material 3 tokens are generated from.
+    pub seed: [u8; 3],
+    pub font_size: f32,
+    pub syntax_highlighting: bool,
+    pub restore_session: bool,
+    pub autosave: bool,
+    pub autosave_delay_secs: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            seed: DEFAULT_SEED,
+            font_size: 14.5,
+            syntax_highlighting: true,
+            restore_session: true,
+            autosave: true,
+            autosave_delay_secs: 3.0,
+        }
+    }
+}
+
+impl Settings {
+    fn path() -> PathBuf {
+        config_dir().join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| serde_json::from_str::<Settings>(&s).ok())
+            .map(|mut s| {
+                s.font_size = s.font_size.clamp(8.0, 40.0);
+                s.autosave_delay_secs = s.autosave_delay_secs.clamp(1.0, 60.0);
+                s
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            write_atomic(&Self::path(), &json);
+        }
+    }
+}
+
+// ------------------------------------------------------------------- session
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default, Debug)]
+pub struct SessionDoc {
+    pub path: String,
+    /// Caret position in characters.
+    pub cursor: usize,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default, Debug)]
+pub struct WindowState {
+    pub size: [f32; 2],
+    pub pos: Option<[f32; 2]>,
+    pub maximized: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Default, Debug)]
+#[serde(default)]
+pub struct Session {
+    pub root: Option<String>,
+    pub docs: Vec<SessionDoc>,
+    pub active: usize,
+    pub expanded: Vec<String>,
+    pub window: Option<WindowState>,
+}
+
+impl Session {
+    fn path() -> PathBuf {
+        config_dir().join("session.json")
+    }
+
+    pub fn load() -> Self {
+        fs::read_to_string(Self::path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    pub fn save_json(json: &str) {
+        write_atomic(&Self::path(), json.as_bytes());
+    }
+}
+
+// ------------------------------------------------------------------ recovery
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RecoveredDoc {
+    pub path: Option<String>,
+    pub untitled_name: String,
+    pub text: String,
+    pub crlf: bool,
+    #[serde(default)]
+    pub cursor: usize,
+}
+
+fn recovery_dir() -> PathBuf {
+    config_dir().join("recovery")
+}
+
+/// A unique, stable file key for a document in this run of the app.
+pub fn new_recovery_key(id: u64) -> String {
+    static START: OnceLock<u128> = OnceLock::new();
+    let start = START.get_or_init(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    });
+    format!("{start:x}-{id}")
+}
+
+pub fn recovery_write(key: &str, doc: &RecoveredDoc) {
+    if let Ok(json) = serde_json::to_vec(doc) {
+        write_atomic(&recovery_dir().join(format!("{key}.json")), &json);
+    }
+}
+
+pub fn recovery_remove(key: &str) {
+    let _ = fs::remove_file(recovery_dir().join(format!("{key}.json")));
+}
+
+pub fn recovery_clear_all() {
+    let _ = fs::remove_dir_all(recovery_dir());
+}
+
+pub fn recovery_list() -> Vec<RecoveredDoc> {
+    let Ok(read) = fs::read_dir(recovery_dir()) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<_> = read
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+    entries
+        .iter()
+        .filter_map(|e| fs::read_to_string(e.path()).ok())
+        .filter_map(|s| serde_json::from_str::<RecoveredDoc>(&s).ok())
+        .collect()
+}

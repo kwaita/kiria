@@ -1,3 +1,6 @@
+//! Search behind the top-bar search field: file names, open buffers, and
+//! (on Enter) the text of every file in the opened folder.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +21,7 @@ pub enum Target {
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub target: Target,
+    /// `(line, start_char, len_chars)` for a text match; `None` for a file-name match.
     pub at: Option<(usize, usize, usize)>,
     pub title: String,
     pub detail: String,
@@ -32,6 +36,7 @@ pub struct SearchState {
 }
 
 impl SearchState {
+    /// Puts back the query the current hits were computed for.
     pub fn restore_query(&mut self) {
         self.query = self.computed_for.clone();
     }
@@ -43,6 +48,7 @@ impl SearchState {
         &self.content
     }
 
+    /// Hit at a suggestion index (files first, then matches).
     pub fn hit(&self, index: usize) -> Option<&Hit> {
         if index < self.files.len() {
             self.files.get(index)
@@ -51,6 +57,7 @@ impl SearchState {
         }
     }
 
+    /// Cheap, live search: file names plus the text of open buffers.
     pub fn refresh(&mut self, explorer: &Explorer, docs: &[Doc]) {
         if self.query == self.computed_for {
             return;
@@ -94,6 +101,7 @@ impl SearchState {
         }
     }
 
+    /// Full search (on Enter): also reads every file of the folder from disk.
     pub fn search_project(&mut self, explorer: &Explorer, docs: &[Doc]) {
         self.computed_for.clear();
         self.refresh(explorer, docs);
@@ -106,6 +114,7 @@ impl SearchState {
             if self.content.len() >= MAX_CONTENT_HITS {
                 break;
             }
+            // Open buffers were already searched (and may differ from disk).
             if docs.iter().any(|d| d.path.as_deref() == Some(path.as_path())) {
                 continue;
             }
