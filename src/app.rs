@@ -1,5 +1,6 @@
 //! Application state and the main UI loop.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -17,6 +18,9 @@ use egui_material3::{
 };
 
 use crate::docs::{Doc, Jump};
+use crate::editing;
+use crate::layout::{self, Node, PaneId, Tab, Zone};
+use crate::md;
 use crate::editor::{self, EditCommand};
 use crate::explorer::{id_of, Explorer};
 use crate::find::FindState;
@@ -51,6 +55,17 @@ struct Prompt {
     target: Option<PathBuf>,
     input: String,
     fresh: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SideTab {
+    Explorer,
+    Git,
+}
+
+struct DragTab {
+    tab: Tab,
+    from: PaneId,
 }
 
 enum Dialog {
@@ -132,6 +147,13 @@ pub struct App {
     recovered: Vec<storage::RecoveredDoc>,
     // status bar
     cursor_info: (usize, usize, usize, usize),
+    cursor_count: usize,
+    panes: layout::Layout,
+    side_tab: SideTab,
+    drag: Option<DragTab>,
+    pane_rects: HashMap<PaneId, Rect>,
+    queued: Vec<Action>,
+    started: Instant,
     // persistence
     window: WindowState,
     last_session_json: String,
@@ -168,6 +190,13 @@ impl App {
             last_title: String::new(),
             recovered: Vec::new(),
             cursor_info: (1, 1, 0, 1),
+            cursor_count: 1,
+            panes: layout::Layout::new(),
+            side_tab: SideTab::Explorer,
+            drag: None,
+            pane_rects: HashMap::new(),
+            queued: Vec::new(),
+            started: Instant::now(),
             window: session.window.clone().unwrap_or_default(),
             last_session_json: String::new(),
             last_persist: Instant::now(),
@@ -333,6 +362,8 @@ impl App {
             match existing {
                 Some(i) => {
                     storage::recovery_remove(&self.docs[i].recovery_key);
+                    let mut doc = doc;
+                    doc.id = self.docs[i].id; // keep the tab pointing at it
                     self.docs[i] = doc;
                 }
                 None => {
@@ -342,9 +373,13 @@ impl App {
                         && !self.docs[0].dirty
                         && self.docs[0].text.is_empty()
                     {
+                        self.panes.remove_doc(self.docs[0].id);
                         self.docs.clear();
                     }
+                    let id = doc.id;
                     self.docs.push(doc);
+                    let f = self.panes.focused;
+                    self.panes.show_in(f, Tab::Doc(id));
                 }
             }
         }
@@ -375,8 +410,28 @@ impl App {
         self.activate(self.docs.len() - 1);
     }
 
+    /// Points `self.active` at the document shown in the focused pane.
+    fn sync_active(&mut self) {
+        if let Some(tab) = self.panes.active_tab() {
+            if let Some(i) = self.docs.iter().position(|d| d.id == tab.doc_id()) {
+                self.active = i;
+            }
+        }
+    }
+
+    fn sync_active_if_needed(&mut self) {
+        if !self.docs.is_empty() {
+            self.sync_active();
+        }
+    }
+
     fn activate(&mut self, index: usize) {
         if index < self.docs.len() {
+            let id = self.docs[index].id;
+            if !self.panes.activate_tab(Tab::Doc(id)) {
+                let f = self.panes.focused;
+                self.panes.show_in(f, Tab::Doc(id));
+            }
             self.active = index;
             self.focus_editor = true;
             let path = self.docs[index].path.clone();
@@ -402,6 +457,7 @@ impl App {
                     && !self.docs[0].dirty
                     && self.docs[0].text.is_empty()
                 {
+                    self.panes.remove_doc(self.docs[0].id);
                     self.docs.clear();
                 }
                 self.docs.push(doc);
@@ -409,6 +465,36 @@ impl App {
             }
             Err(e) => self.say(format!("Could not open {}: {e}", display_name(path))),
         }
+    }
+
+    /// Opens `path` in a new pane to the right of the focused one (Alt+click).
+    fn open_split(&mut self, path: &Path) {
+        if self.docs.is_empty() {
+            self.open_path(path);
+            return;
+        }
+        let id = match self.docs.iter().find(|d| d.path.as_deref() == Some(path)) {
+            Some(d) => d.id,
+            None => {
+                let id = self.alloc_id();
+                match Doc::open(id, path) {
+                    Ok(doc) => {
+                        self.docs.push(doc);
+                        id
+                    }
+                    Err(e) => {
+                        self.say(format!("Could not open {}: {e}", display_name(path)));
+                        return;
+                    }
+                }
+            }
+        };
+        let cur = self.panes.focused;
+        self.panes.drop_tab(cur, Zone::Right, Tab::Doc(id));
+        self.sync_active();
+        self.focus_editor = true;
+        let p = self.docs.get(self.active).and_then(|d| d.path.clone());
+        self.explorer.reveal(p.as_deref());
     }
 
     fn save_doc(&mut self, index: usize) -> bool {
@@ -475,17 +561,15 @@ impl App {
         }
         let doc = self.docs.remove(index);
         storage::recovery_remove(&doc.recovery_key);
+        self.panes.remove_doc(doc.id);
         if self.docs.is_empty() {
             self.active = 0;
             self.find.open = false;
             self.explorer.reveal(None);
         } else {
-            let next = if index < self.active || self.active >= self.docs.len() {
-                self.active.saturating_sub(1).min(self.docs.len() - 1)
-            } else {
-                self.active
-            };
-            self.activate(next);
+            self.sync_active();
+            let a = self.active.min(self.docs.len() - 1);
+            self.activate(a);
         }
     }
 
@@ -694,10 +778,43 @@ impl App {
                     self.save_doc_as(self.active);
                 }
             }
-            Action::CloseTab => {
-                if !self.docs.is_empty() {
-                    self.request_close(self.active);
+            Action::CloseTab => match self.panes.active_tab() {
+                Some(Tab::Preview(_)) => {
+                    if let Some(t) = self.panes.active_tab() {
+                        self.panes.remove_tab(t);
+                        self.sync_active();
+                    }
                 }
+                _ => {
+                    if !self.docs.is_empty() {
+                        self.request_close(self.active);
+                    }
+                }
+            },
+            Action::ToggleWordWrap => {
+                self.settings.word_wrap = !self.settings.word_wrap;
+                let on = self.settings.word_wrap;
+                self.say(format!("Word wrap {}", if on { "on" } else { "off" }));
+            }
+            Action::PreviewMarkdown => {
+                let Some(doc) = self.docs.get(self.active) else { return };
+                let is_md = doc
+                    .path
+                    .as_deref()
+                    .and_then(|p| p.extension())
+                    .is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "md" | "markdown" | "mdx"));
+                if !is_md {
+                    self.say("Open a Markdown (.md) file to preview it");
+                    return;
+                }
+                let id = doc.id;
+                let pane = self
+                    .panes
+                    .find_tab(Tab::Doc(id))
+                    .map(|(p, _)| p)
+                    .unwrap_or(self.panes.focused);
+                self.panes.show_in(pane, Tab::Preview(id));
+                self.sync_active();
             }
             Action::Quit => {
                 if self.has_unsaved() && !self.allow_quit {
@@ -799,6 +916,7 @@ impl App {
     fn shortcuts(&self, ctx: &egui::Context) -> Vec<Action> {
         // More specific shortcuts first (Ctrl+Shift+S before Ctrl+S).
         let table = [
+            (topbar::SC_PREVIEW, Action::PreviewMarkdown),
             (topbar::SC_PALETTE, Action::Palette),
             (topbar::SC_FIND_FILES, Action::FindInFiles),
             (topbar::SC_SAVE_AS, Action::SaveAs),
@@ -813,16 +931,75 @@ impl App {
             (topbar::SC_FIND, Action::Find),
             (topbar::SC_REPLACE, Action::Replace),
             (topbar::SC_SETTINGS, Action::Settings),
+            (topbar::SC_WRAP, Action::ToggleWordWrap),
         ];
         let mut out = Vec::new();
         ctx.input_mut(|i| {
+            let mut alt_used = false;
             for (sc, action) in table {
                 if i.consume_shortcut(&sc) {
+                    alt_used |= sc.modifiers.alt;
                     out.push(action);
                 }
             }
+            // Alt+letter also delivers the letter as text; don't type it.
+            if alt_used && !cfg!(target_os = "macos") {
+                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+            }
         });
         out
+    }
+}
+
+/// Cherry-blossom petals drifting down over `rect` (deterministic in `t`).
+fn draw_petals(ui: &egui::Ui, rect: Rect, t: f32) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let hash = |i: usize, k: u32| -> f32 {
+        let mut x = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(k.wrapping_mul(40_503));
+        x ^= x >> 15;
+        x = x.wrapping_mul(2_246_822_519);
+        x ^= x >> 13;
+        (x & 0xFFFF) as f32 / 65536.0
+    };
+    let colors = [
+        Color32::from_rgb(0xF9, 0xA8, 0xC4),
+        Color32::from_rgb(0xFB, 0xC4, 0xD6),
+        Color32::from_rgb(0xF0, 0x80, 0xAC),
+    ];
+    let travel = rect.height() + 60.0;
+    for i in 0..38 {
+        let size = 5.0 + hash(i, 1) * 8.0;
+        let speed = 20.0 + hash(i, 2) * 34.0;
+        let phase = hash(i, 3);
+        let sway = 16.0 + hash(i, 5) * 40.0;
+        let freq = 0.5 + hash(i, 6) * 0.9;
+        let y = rect.top() - 30.0 + (t * speed + phase * travel).rem_euclid(travel);
+        let drift = (y - rect.top()) * 0.10;
+        let x = rect.left()
+            + (hash(i, 4) * rect.width() + (t * freq + phase * 6.28).sin() * sway + drift)
+                .rem_euclid(rect.width());
+        let flip = (t * (1.0 + hash(i, 9)) + phase * 9.0).cos().abs() * 0.7 + 0.3;
+        let angle = hash(i, 7) * 6.28 + t * (hash(i, 8) - 0.5) * 2.4;
+        let (sa, ca) = angle.sin_cos();
+        let pts: Vec<egui::Pos2> = (0..14)
+            .map(|k| {
+                let a = k as f32 / 14.0 * std::f32::consts::TAU;
+                // A slightly pointed ellipse, squashed as the petal "flips".
+                let r = 1.0 + 0.22 * a.cos();
+                let (px, py) = (a.cos() * size * flip * r, a.sin() * size * 0.62);
+                egui::pos2(x + px * ca - py * sa, y + px * sa + py * ca)
+            })
+            .collect();
+        let base = colors[(hash(i, 10) * 3.0) as usize % 3];
+        let alpha = 0.55 + hash(i, 11) * 0.4;
+        painter.add(egui::Shape::convex_polygon(pts, base.gamma_multiply(alpha), egui::Stroke::NONE));
+    }
+}
+
+fn first_leaf(n: &Node) -> PaneId {
+    match n {
+        Node::Leaf(i) => *i,
+        Node::Split { a, .. } => first_leaf(a),
     }
 }
 
@@ -842,36 +1019,87 @@ impl App {
         ui.add_space(6.0);
         let header_w = ui.available_width();
         ui.allocate_ui_with_layout(
-            vec2(header_w, 36.0),
+            vec2(header_w, 38.0),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("EXPLORER")
-                        .size(11.5)
-                        .strong()
-                        .color(theme::color(&ctx, ColorRole::OnSurfaceVariant)),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(icon_button_standard("folder_open"))
-                        .on_hover_text("Open Folder…")
-                        .clicked()
-                    {
-                        actions.push(Action::OpenFolder);
+                ui.add_space(4.0);
+                for (tab, icon, tip) in [
+                    (SideTab::Explorer, "folder", "Explorer"),
+                    (SideTab::Git, "fork_right", "Source Control (Git)"),
+                ] {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(42.0, 34.0), Sense::click());
+                    let sel = self.side_tab == tab;
+                    if sel {
+                        ui.painter().rect_filled(
+                            rect,
+                            10.0,
+                            theme::color(&ctx, ColorRole::PrimaryContainer).gamma_multiply(0.55),
+                        );
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(rect, 10.0, theme::color(&ctx, ColorRole::SurfaceContainerHighest));
                     }
-                    if self.explorer.root.is_some()
-                        && ui
-                            .add(icon_button_standard("refresh"))
-                            .on_hover_text("Refresh")
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        material_symbol_text(icon),
+                        FontId::proportional(22.0),
+                        theme::color(&ctx, if sel { ColorRole::OnSurface } else { ColorRole::OnSurfaceVariant }),
+                    );
+                    if resp.on_hover_text(tip).clicked() {
+                        self.side_tab = tab;
+                    }
+                }
+                if self.side_tab == SideTab::Explorer {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(icon_button_standard("folder_open"))
+                            .on_hover_text("Open Folder…")
                             .clicked()
-                    {
-                        self.explorer.refresh();
-                    }
-                });
+                        {
+                            actions.push(Action::OpenFolder);
+                        }
+                        if self.explorer.root.is_some()
+                            && ui
+                                .add(icon_button_standard("refresh"))
+                                .on_hover_text("Refresh")
+                                .clicked()
+                        {
+                            self.explorer.refresh();
+                        }
+                    });
+                }
             },
         );
         ui.add_space(2.0);
+
+        if self.side_tab == SideTab::Git {
+            let muted = theme::color(&ctx, ColorRole::OnSurfaceVariant);
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(material_symbol_text("fork_right"))
+                        .size(40.0)
+                        .color(muted),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new("Source Control").size(16.0).strong());
+                ui.add_space(4.0);
+                ui.label(RichText::new("To implement").color(muted));
+                ui.add_space(14.0);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "Git is not built in yet. Meanwhile the editor marks changed lines next to the line numbers (compared with the file as it was when you opened it).",
+                    )
+                    .size(12.5)
+                    .color(muted),
+                );
+            });
+            return;
+        }
 
         if self.explorer.root.is_none() {
             ui.add_space(24.0);
@@ -905,7 +1133,11 @@ impl App {
                     tree_rect = Some(r.rect);
                 });
             if let Some(clicked) = self.explorer.clicked_file(current.as_deref()) {
-                self.open_path(&clicked);
+                if ui.input(|i| i.modifiers.alt) {
+                    self.open_split(&clicked);
+                } else {
+                    self.open_path(&clicked);
+                }
             } else {
                 // Clicking the already-active file toggled it off; put it back.
                 let active = self.docs.get(self.active).and_then(|d| d.path.clone());
@@ -1005,7 +1237,18 @@ impl App {
         }
     }
 
-    fn tab_strip(&mut self, ui: &mut egui::Ui) {
+    // ------------------------------------------------------------------ panes
+
+    fn tab_title(&self, tab: Tab) -> (String, bool) {
+        let doc = self.docs.iter().find(|d| d.id == tab.doc_id());
+        let name = doc.map(|d| d.name()).unwrap_or_default();
+        match tab {
+            Tab::Doc(_) => (name, doc.is_some_and(|d| d.dirty)),
+            Tab::Preview(_) => (format!("Preview: {name}"), false),
+        }
+    }
+
+    fn tab_strip(&mut self, ui: &mut egui::Ui, pid: PaneId, focused: bool) {
         let ctx = ui.ctx().clone();
         let strip_h = 36.0;
         let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), strip_h), Sense::hover());
@@ -1016,17 +1259,46 @@ impl App {
             [strip.left_bottom(), strip.right_bottom()],
             egui::Stroke::new(1.0, c(ColorRole::OutlineVariant)),
         );
+        let Some(pane) = self.panes.pane(pid) else { return };
+        let active_i = pane.active;
+        let tabs: Vec<(Tab, String, bool)> = pane
+            .tabs
+            .iter()
+            .map(|t| {
+                let (name, dirty) = self.tab_title(*t);
+                (*t, name, dirty)
+            })
+            .collect();
+
+        // Markdown preview button for the active document.
+        let active_md = tabs.get(active_i).is_some_and(|(t, _, _)| {
+            matches!(t, Tab::Doc(_))
+                && self
+                    .docs
+                    .iter()
+                    .find(|d| d.id == t.doc_id())
+                    .and_then(|d| d.path.as_deref())
+                    .and_then(|p| p.extension())
+                    .is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "md" | "markdown" | "mdx"))
+        });
+        let reserve = if active_md { 44.0 } else { 0.0 };
 
         let font = FontId::proportional(13.5);
         let icon_font = FontId::proportional(16.0);
-        let n = self.docs.len().max(1) as f32;
-        let max_each = (strip.width() / n).min(220.0);
+        let n = tabs.len().max(1) as f32;
+        let max_each = ((strip.width() - reserve) / n).min(220.0);
 
         let mut select = None;
         let mut close = None;
+        let mut drag_start = None;
         let mut x = strip.left();
-        for (i, doc) in self.docs.iter().enumerate() {
-            let label = doc.name();
+        for (i, (tab_ref, name, dirty)) in tabs.iter().enumerate() {
+            let preview = matches!(tab_ref, Tab::Preview(_));
+            let label = if preview {
+                format!("{}  {name}", material_symbol_text("visibility"))
+            } else {
+                name.clone()
+            };
             let galley = ui
                 .painter()
                 .layout_no_wrap(label.clone(), font.clone(), Color32::WHITE);
@@ -1035,9 +1307,9 @@ impl App {
             let rect = Rect::from_min_size(egui::pos2(x, strip.top()), vec2(w, strip_h));
             x += w;
 
-            let active = i == self.active;
-            let id = Id::unique(("kiria_tab", doc.id));
-            let tab = ui.interact(rect, id, Sense::click());
+            let active = i == active_i;
+            let id = Id::unique(("kiria_tab", pid, tab_ref.doc_id(), preview));
+            let tab = ui.interact(rect, id, Sense::click_and_drag());
             let close_rect = Rect::from_center_size(
                 egui::pos2(rect.right() - 16.0, rect.center().y),
                 vec2(22.0, 22.0),
@@ -1047,11 +1319,8 @@ impl App {
             let painter = ui.painter();
             if active {
                 painter.rect_filled(rect, 0.0, c(ColorRole::SurfaceContainerLowest));
-                painter.rect_filled(
-                    Rect::from_min_size(rect.min, vec2(rect.width(), 2.0)),
-                    0.0,
-                    c(ColorRole::Primary),
-                );
+                let bar = if focused { c(ColorRole::Primary) } else { c(ColorRole::Outline) };
+                painter.rect_filled(Rect::from_min_size(rect.min, vec2(rect.width(), 2.0)), 0.0, bar);
             } else if tab.hovered() {
                 painter.rect_filled(rect, 0.0, c(ColorRole::SurfaceContainerHigh));
             }
@@ -1074,7 +1343,7 @@ impl App {
             );
 
             let show_x = tab.hovered() || close_resp.hovered() || active;
-            if doc.dirty && !(tab.hovered() || close_resp.hovered()) {
+            if *dirty && !(tab.hovered() || close_resp.hovered()) {
                 painter.circle_filled(close_rect.center(), 4.0, c(ColorRole::Primary));
             } else if show_x {
                 if close_resp.hovered() {
@@ -1093,18 +1362,303 @@ impl App {
                 );
             }
 
+            if tab.drag_started() && !close_resp.is_pointer_button_down_on() {
+                drag_start = Some(*tab_ref);
+            }
             if close_resp.clicked() || tab.middle_clicked() {
-                close = Some(i);
+                close = Some(*tab_ref);
             } else if tab.clicked() {
                 select = Some(i);
             }
         }
 
-        if let Some(i) = close {
-            self.request_close(i);
-        } else if let Some(i) = select {
-            self.activate(i);
+        if active_md {
+            let rect = Rect::from_center_size(
+                egui::pos2(strip.right() - 22.0, strip.center().y),
+                vec2(32.0, 28.0),
+            );
+            let resp = ui.interact(rect, Id::unique(("kiria_md_btn", pid)), Sense::click());
+            if resp.hovered() {
+                ui.painter()
+                    .rect_filled(rect, 14.0, c(ColorRole::OnSurface).gamma_multiply(0.12));
+            }
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                material_symbol_text("visibility"),
+                FontId::proportional(19.0),
+                c(ColorRole::OnSurfaceVariant),
+            );
+            if resp.on_hover_text("Open Markdown preview (Ctrl+Shift+M)").clicked() {
+                self.panes.focused = pid;
+                self.sync_active();
+                self.queued.push(Action::PreviewMarkdown);
+            }
         }
+
+        if let Some(t) = drag_start {
+            self.drag = Some(DragTab { tab: t, from: pid });
+        }
+        if let Some(t) = close {
+            match t {
+                Tab::Doc(id) => {
+                    if let Some(i) = self.docs.iter().position(|d| d.id == id) {
+                        self.request_close(i);
+                    }
+                }
+                Tab::Preview(_) => {
+                    self.panes.remove_tab(t);
+                    self.sync_active();
+                }
+            }
+        } else if let Some(i) = select {
+            if let Some(p) = self.panes.pane_mut(pid) {
+                p.active = i;
+            }
+            self.panes.focused = pid;
+            self.sync_active();
+            self.focus_editor = true;
+        }
+    }
+
+    /// The editor area of the pane showing document `did`.
+    fn pane_editor(&mut self, ui: &mut egui::Ui, did: u64, focused: bool) {
+        let Some(idx) = self.docs.iter().position(|d| d.id == did) else { return };
+        if focused {
+            self.active = idx;
+            let doc = &mut self.docs[idx];
+            let (_, new_search) = self.find.refresh(&doc.text, doc.cursor_char);
+            if new_search {
+                if let Some((s, e)) = self.find.current_range() {
+                    doc.jump = Some(Jump { start: s, end: e, select: false, focus: false });
+                }
+            }
+            if self.find.open {
+                self.find_bar(ui);
+            }
+        }
+        let cmd = if focused { self.pending_cmd.take() } else { None };
+        let focus = focused
+            && std::mem::take(&mut self.focus_editor)
+            && !(self.find.open && self.find.focus_query);
+        let lang = if self.settings.syntax_highlighting { self.docs[idx].lang } else { crate::highlight::Lang::None };
+        let params = editor::Params {
+            font_size: self.settings.font_size,
+            highlight: self.settings.syntax_highlighting,
+            dark: self.settings.dark,
+            word_wrap: self.settings.word_wrap,
+            edit: editing::Cfg {
+                tab_spaces: self.settings.tab_spaces,
+                tab_width: self.settings.tab_width as usize,
+                auto_indent: self.settings.auto_indent,
+                auto_pair: self.settings.auto_pair,
+                lang,
+            },
+            matches: if focused && self.find.open { &self.find.chars } else { &[] },
+            current_match: if focused { self.find.current } else { None },
+        };
+        let doc = &mut self.docs[idx];
+        let out = editor::show(ui, doc, &params, cmd, focus);
+        if out.changed {
+            doc.touch();
+        }
+        if focused {
+            self.cursor_info = (out.line, out.col, out.selected, out.lines);
+            self.cursor_count = out.cursors;
+        }
+    }
+
+    fn pane_preview(&mut self, ui: &mut egui::Ui, did: u64) {
+        let Some(doc) = self.docs.iter().find(|d| d.id == did) else { return };
+        let bg = theme::color(ui.ctx(), ColorRole::SurfaceContainerLowest);
+        ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, bg);
+        let base = doc.path.as_deref().and_then(Path::parent);
+        egui::ScrollArea::vertical()
+            .id_salt(("kiria_md_preview", did))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::new()
+                    .inner_margin(Margin::symmetric(28, 20))
+                    .show(ui, |ui| {
+                        md::show(ui, &doc.text, base, self.settings.dark);
+                    });
+            });
+    }
+
+    fn render_pane(&mut self, ui: &mut egui::Ui, rect: Rect, pid: PaneId) {
+        self.pane_rects.insert(pid, rect);
+        // Clicking anywhere in a pane focuses it.
+        if self.dialog.is_none() && self.palette.is_none() {
+            let pressed = ui.input(|i| i.pointer.primary_pressed());
+            if pressed {
+                if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                    if rect.contains(p) && self.panes.focused != pid {
+                        self.panes.focused = pid;
+                        self.sync_active();
+                    }
+                }
+            }
+        }
+        let focused = self.panes.focused == pid;
+        let tab = self
+            .panes
+            .pane(pid)
+            .and_then(|p| p.tabs.get(p.active).copied());
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            self.tab_strip(ui, pid, focused);
+            match tab {
+                Some(Tab::Doc(id)) => self.pane_editor(ui, id, focused),
+                Some(Tab::Preview(id)) => self.pane_preview(ui, id),
+                None => {}
+            }
+        });
+    }
+
+    fn render_node(&mut self, ui: &mut egui::Ui, rect: Rect, node: &mut Node) {
+        match node {
+            Node::Leaf(id) => self.render_pane(ui, rect, *id),
+            Node::Split { dir, frac, a, b } => {
+                let sep = 6.0;
+                let row = *dir == layout::Dir::Row;
+                let total = if row { rect.width() } else { rect.height() } - sep;
+                let first = (total * *frac).round();
+                let (ra, rs, rb) = if row {
+                    (
+                        Rect::from_min_size(rect.min, vec2(first, rect.height())),
+                        Rect::from_min_size(egui::pos2(rect.left() + first, rect.top()), vec2(sep, rect.height())),
+                        Rect::from_min_max(egui::pos2(rect.left() + first + sep, rect.top()), rect.max),
+                    )
+                } else {
+                    (
+                        Rect::from_min_size(rect.min, vec2(rect.width(), first)),
+                        Rect::from_min_size(egui::pos2(rect.left(), rect.top() + first), vec2(rect.width(), sep)),
+                        Rect::from_min_max(egui::pos2(rect.left(), rect.top() + first + sep), rect.max),
+                    )
+                };
+                let sid = Id::unique(("kiria_split", first_leaf(a), first_leaf(b)));
+                let resp = ui.interact(rs, sid, Sense::drag());
+                if resp.dragged() {
+                    let d = resp.drag_delta();
+                    *frac = (*frac + if row { d.x } else { d.y } / total.max(1.0)).clamp(0.12, 0.88);
+                }
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(if row {
+                        egui::CursorIcon::ResizeHorizontal
+                    } else {
+                        egui::CursorIcon::ResizeVertical
+                    });
+                }
+                let col = if resp.hovered() || resp.dragged() {
+                    theme::color(ui.ctx(), ColorRole::Primary)
+                } else {
+                    theme::color(ui.ctx(), ColorRole::OutlineVariant)
+                };
+                let line = if row {
+                    Rect::from_center_size(rs.center(), vec2(2.0, rs.height()))
+                } else {
+                    Rect::from_center_size(rs.center(), vec2(rs.width(), 2.0))
+                };
+                ui.painter().rect_filled(line, 0.0, col);
+                self.render_node(ui, ra, a);
+                self.render_node(ui, rb, b);
+            }
+        }
+    }
+
+    /// Shows the drop target while a tab is dragged, and performs the drop.
+    fn drag_overlay(&mut self, ui: &mut egui::Ui) {
+        let Some(d) = &self.drag else { return };
+        let (tab, _from) = (d.tab, d.from);
+        let ctx = ui.ctx().clone();
+        let (pos, released) = ctx.input(|i| {
+            (
+                i.pointer.interact_pos().or(i.pointer.hover_pos()),
+                i.pointer.any_released(),
+            )
+        });
+        let Some(pos) = pos else {
+            if released {
+                self.drag = None;
+            }
+            return;
+        };
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+
+        let (name, _) = self.tab_title(tab);
+        egui::Area::new(Id::unique("kiria_drag_ghost"))
+            .order(Order::Tooltip)
+            .fixed_pos(pos + vec2(14.0, 10.0))
+            .interactable(false)
+            .show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::color(&ctx, ColorRole::SurfaceContainerHighest))
+                    .stroke(egui::Stroke::new(1.0, theme::color(&ctx, ColorRole::Primary)))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(name).size(13.0));
+                    });
+            });
+
+        let target = self
+            .pane_rects
+            .iter()
+            .find(|(_, r)| r.contains(pos))
+            .map(|(id, r)| (*id, *r));
+        if let Some((pid, r)) = target {
+            let strip_h = 36.0;
+            let body = Rect::from_min_max(egui::pos2(r.left(), r.top() + strip_h), r.max);
+            let zone = if pos.y < r.top() + strip_h {
+                Zone::Center
+            } else {
+                let fx = (pos.x - body.left()) / body.width().max(1.0);
+                let fy = (pos.y - body.top()) / body.height().max(1.0);
+                if fx < 0.25 {
+                    Zone::Left
+                } else if fx > 0.75 {
+                    Zone::Right
+                } else if fy < 0.25 {
+                    Zone::Top
+                } else if fy > 0.75 {
+                    Zone::Bottom
+                } else {
+                    Zone::Center
+                }
+            };
+            let hl = match zone {
+                Zone::Left => Rect::from_min_max(body.min, egui::pos2(body.center().x, body.bottom())),
+                Zone::Right => Rect::from_min_max(egui::pos2(body.center().x, body.top()), body.max),
+                Zone::Top => Rect::from_min_max(body.min, egui::pos2(body.right(), body.center().y)),
+                Zone::Bottom => Rect::from_min_max(egui::pos2(body.left(), body.center().y), body.max),
+                Zone::Center => body,
+            };
+            let primary = theme::color(&ctx, ColorRole::Primary);
+            let painter = ctx.layer_painter(egui::LayerId::new(Order::Foreground, Id::unique("kiria_drop_zone")));
+            painter.rect_filled(hl.shrink(3.0), 8.0, primary.gamma_multiply(0.25));
+            painter.rect_stroke(hl.shrink(3.0), 8.0, egui::Stroke::new(2.0, primary), egui::StrokeKind::Inside);
+            if released {
+                self.panes.drop_tab(pid, zone, tab);
+                self.sync_active();
+                self.focus_editor = true;
+            }
+        }
+        if released {
+            self.drag = None;
+        }
+    }
+
+    fn central(&mut self, ui: &mut egui::Ui) -> Vec<Action> {
+        if self.docs.is_empty() {
+            return self.welcome(ui);
+        }
+        self.pane_rects.clear();
+        let rect = ui.available_rect_before_wrap();
+        let mut root = std::mem::replace(&mut self.panes.root, Node::Leaf(0));
+        self.render_node(ui, rect, &mut root);
+        self.panes.root = root;
+        self.drag_overlay(ui);
+        Vec::new()
     }
 
     // ------------------------------------------------------- find & replace
@@ -1328,6 +1882,9 @@ impl App {
             }
             ui.label(txt(pos, strong));
             ui.label(txt(format!("{lines} lines"), muted));
+            if self.cursor_count > 1 {
+                ui.label(txt(format!("{} cursors", self.cursor_count), theme::color(&ctx, ColorRole::Primary)));
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
@@ -1344,6 +1901,10 @@ impl App {
                     format!("Autosave {}", if self.settings.autosave { "on" } else { "off" }),
                     muted,
                 ));
+                ui.label(txt(
+                    format!("Wrap {}", if self.settings.word_wrap { "on" } else { "off" }),
+                    muted,
+                ));
             });
         });
     }
@@ -1357,6 +1918,8 @@ impl App {
             0.0,
             theme::color(&ctx, ColorRole::SurfaceContainerLowest),
         );
+        draw_petals(ui, rect, self.started.elapsed().as_secs_f32());
+        ctx.request_repaint();
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((rect.height() * 0.24).max(20.0));
@@ -1515,6 +2078,23 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings, tab: &mut SettingsTab) {
                                 .trailing_fill(true)
                                 .suffix(" px"),
                         );
+                        ui.add_space(18.0);
+                        section(ui, "Typing");
+                        ui.add(egui_material3::switch(&mut s.tab_spaces).text("Tab key inserts spaces"));
+                        ui.add_enabled_ui(s.tab_spaces, |ui| {
+                            let mut w = s.tab_width as f32;
+                            ui.add(
+                                egui::Slider::new(&mut w, 1.0..=8.0)
+                                    .step_by(1.0)
+                                    .trailing_fill(true)
+                                    .suffix(" spaces per tab"),
+                            );
+                            s.tab_width = w as u8;
+                        });
+                        ui.add_space(6.0);
+                        ui.add(egui_material3::switch(&mut s.auto_indent).text("Auto-indent on Enter"));
+                        ui.add(egui_material3::switch(&mut s.auto_pair).text("Pair brackets and quotes"));
+                        ui.add(egui_material3::switch(&mut s.word_wrap).text("Word wrap"));
                         ui.add_space(18.0);
                         section(ui, "Code");
                         ui.add(
@@ -2058,18 +2638,23 @@ impl eframe::App for App {
                     &mut self.open_menu,
                     &mut self.search,
                     self.settings.dark,
+                    self.settings.word_wrap,
                     &mut actions,
                 );
             });
 
         // Palette.
         if let Some(st) = &mut self.palette {
-            match palette::show(&ctx, st, &self.palette_cmds) {
+            match palette::show(&ctx, st, &self.palette_cmds, &self.explorer.files, self.explorer.root.as_deref()) {
                 palette::Outcome::Open => {}
                 palette::Outcome::Close => self.palette = None,
                 palette::Outcome::Run(a) => {
                     self.palette = None;
                     actions.push(a);
+                }
+                palette::Outcome::OpenFile(p) => {
+                    self.palette = None;
+                    self.open_path(&p);
                 }
             }
         }
@@ -2100,50 +2685,13 @@ impl eframe::App for App {
             .show(ui, |ui| self.sidebar(ui));
         self.tree_menu_ui(&ctx);
 
-        // Editor in the middle.
+        // Editor area (split panes) in the middle.
+        self.sync_active_if_needed();
         let mut late: Vec<Action> = Vec::new();
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            if self.docs.is_empty() {
-                late = self.welcome(ui);
-                return;
-            }
-            self.tab_strip(ui);
-
-            if let Some(doc) = self.docs.get_mut(self.active) {
-                let (_, new_search) = self.find.refresh(&doc.text, doc.cursor_char);
-                if new_search {
-                    if let Some((s, e)) = self.find.current_range() {
-                        doc.jump = Some(Jump {
-                            start: s,
-                            end: e,
-                            select: false,
-                            focus: false,
-                        });
-                    }
-                }
-            }
-            if self.find.open {
-                self.find_bar(ui);
-            }
-
-            let cmd = self.pending_cmd.take();
-            let focus = std::mem::take(&mut self.focus_editor)
-                && !(self.find.open && self.find.focus_query);
-            let params = editor::Params {
-                font_size: self.settings.font_size,
-                highlight: self.settings.syntax_highlighting,
-                dark: self.settings.dark,
-                matches: if self.find.open { &self.find.chars } else { &[] },
-                current_match: self.find.current,
-            };
-            if let Some(doc) = self.docs.get_mut(self.active) {
-                let out = editor::show(ui, doc, &params, cmd, focus);
-                if out.changed {
-                    doc.touch();
-                }
-                self.cursor_info = (out.line, out.col, out.selected, out.lines);
-            }
+            late = self.central(ui);
         });
+        late.extend(std::mem::take(&mut self.queued));
         for a in late {
             self.handle(&ctx, a);
         }

@@ -750,9 +750,9 @@ impl Palette {
 }
 
 /// Builds the text layout (one coloured section per token).
-pub fn build_job(text: &str, lang: Lang, pal: &Palette, font: &FontId) -> Arc<LayoutJob> {
+pub fn build_job(text: &str, lang: Lang, pal: &Palette, font: &FontId, wrap: f32) -> Arc<LayoutJob> {
     let mut job = LayoutJob::default();
-    job.wrap.max_width = f32::INFINITY;
+    job.wrap.max_width = wrap;
     let fmt = |k: Kind| TextFormat::simple(font.clone(), pal.color(k));
 
     if lang == Lang::None || text.is_empty() {

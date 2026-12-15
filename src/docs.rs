@@ -3,8 +3,11 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
+use crate::diff::{self, LineDiff};
+use crate::editing::Cur;
 use crate::highlight::Lang;
 use crate::storage::{self, RecoveredDoc};
 
@@ -43,6 +46,12 @@ pub struct Doc {
     pub recovery_key: String,
     /// Caret position in chars (kept up to date by the editor).
     pub cursor_char: usize,
+    /// The text as it was when the file was opened (for change markers).
+    pub baseline: Option<String>,
+    /// Extra cursors besides the one egui's text widget owns.
+    pub extra: Vec<Cur>,
+    diff: Option<(u64, usize, Arc<LineDiff>)>,
+    pub pos_cache: Option<(usize, u64, (usize, usize))>,
 }
 
 impl Doc {
@@ -63,6 +72,10 @@ impl Doc {
             last_snapshot: None,
             recovery_key: storage::new_recovery_key(id),
             cursor_char: 0,
+            baseline: None,
+            extra: Vec::new(),
+            diff: None,
+            pos_cache: None,
         }
     }
 
@@ -82,7 +95,9 @@ impl Doc {
             String::from_utf8(bytes).map_err(|_| io::Error::other("not a UTF-8 text file"))?;
         let crlf = raw.contains("\r\n");
         let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
-        Ok(Self::base(id, Some(path.to_path_buf()), text, crlf))
+        let mut d = Self::base(id, Some(path.to_path_buf()), text, crlf);
+        d.baseline = Some(d.text.clone());
+        Ok(d)
     }
 
     /// A document rebuilt from a crash-recovery snapshot (always dirty).
@@ -96,6 +111,12 @@ impl Doc {
             };
         }
         d.cursor_char = r.cursor;
+        // Compare against what is on disk, if the file still exists.
+        d.baseline = d
+            .path
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|t| t.replace("\r\n", "\n"));
         d.touch();
         d
     }
@@ -131,6 +152,40 @@ impl Doc {
         self.snapshot_rev = None;
         storage::recovery_remove(&self.recovery_key);
         Ok(())
+    }
+
+    /// Line changes against the baseline (cached per revision).
+    pub fn line_diff(&mut self) -> Option<Arc<LineDiff>> {
+        let base = self.baseline.as_ref()?;
+        let key = (self.rev, self.text.len());
+        if let Some((r, l, d)) = &self.diff {
+            if (*r, *l) == key {
+                return Some(d.clone());
+            }
+        }
+        let d = Arc::new(diff::compute(base, &self.text));
+        self.diff = Some((key.0, key.1, d.clone()));
+        Some(d)
+    }
+
+    /// 1-based (line, column) of char index `idx`, cached.
+    pub fn line_col(&mut self, idx: usize) -> (usize, usize) {
+        if let Some((i, r, v)) = self.pos_cache {
+            if i == idx && r == self.rev {
+                return v;
+            }
+        }
+        let (mut line, mut col) = (1usize, 1usize);
+        for c in self.text.chars().take(idx) {
+            if c == '\n' {
+                line += 1;
+                col = 1;
+            } else {
+                col += 1;
+            }
+        }
+        self.pos_cache = Some((idx, self.rev, (line, col)));
+        (line, col)
     }
 
     pub fn snapshot(&self) -> RecoveredDoc {

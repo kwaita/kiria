@@ -33,6 +33,10 @@ pub const SC_REPLACE: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::H);
 pub const SC_FIND_FILES: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::F);
 pub const SC_PALETTE: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::P);
 pub const SC_SETTINGS: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::Comma);
+pub const SC_WRAP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::Z);
+pub const SC_PREVIEW: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::M);
+pub const SC_CURSOR_UP: KeyboardShortcut = KeyboardShortcut::new(Modifiers { alt: true, command: true, ..Modifiers::NONE }, Key::ArrowUp);
+pub const SC_CURSOR_DOWN: KeyboardShortcut = KeyboardShortcut::new(Modifiers { alt: true, command: true, ..Modifiers::NONE }, Key::ArrowDown);
 pub const SC_FIND_NEXT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F3);
 pub const SC_FIND_PREV: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F3);
 
@@ -55,6 +59,8 @@ pub enum Action {
     FindInFiles,
     ToggleTheme,
     ToggleSyntax,
+    ToggleWordWrap,
+    PreviewMarkdown,
     ToggleAutosave,
     FontBigger,
     FontSmaller,
@@ -79,7 +85,7 @@ pub enum Menu {
 
 enum Entry {
     Item {
-        label: &'static str,
+        label: String,
         icon: &'static str,
         shortcut: Option<KeyboardShortcut>,
         action: Action,
@@ -88,20 +94,20 @@ enum Entry {
 }
 
 fn item(
-    label: &'static str,
+    label: impl Into<String>,
     icon: &'static str,
     shortcut: Option<KeyboardShortcut>,
     action: Action,
 ) -> Entry {
     Entry::Item {
-        label,
+        label: label.into(),
         icon,
         shortcut,
         action,
     }
 }
 
-fn entries(menu: Menu) -> Vec<Entry> {
+fn entries(menu: Menu, word_wrap: bool) -> Vec<Entry> {
     match menu {
         Menu::File => vec![
             item("New File", "note_add", Some(SC_NEW), Action::NewFile),
@@ -155,6 +161,17 @@ fn entries(menu: Menu) -> Vec<Entry> {
                 Some(KeyboardShortcut::new(CMD, Key::A)),
                 Action::Edit(EditCommand::SelectAll),
             ),
+            Entry::Separator,
+            item("Add Cursor Above", "keyboard_arrow_up", Some(SC_CURSOR_UP), Action::Edit(EditCommand::AddCursorAbove)),
+            item("Add Cursor Below", "keyboard_arrow_down", Some(SC_CURSOR_DOWN), Action::Edit(EditCommand::AddCursorBelow)),
+            item(
+                if word_wrap { "Word Wrap: On" } else { "Word Wrap: Off" },
+                "wrap_text",
+                Some(SC_WRAP),
+                Action::ToggleWordWrap,
+            ),
+            item("Markdown Preview", "visibility", Some(SC_PREVIEW), Action::PreviewMarkdown),
+            Entry::Separator,
             item("Find…", "search", Some(SC_FIND), Action::Find),
             item("Replace…", "find_replace", Some(SC_REPLACE), Action::Replace),
             item("Find in Files", "manage_search", Some(SC_FIND_FILES), Action::FindInFiles),
@@ -173,6 +190,7 @@ pub fn show(
     open_menu: &mut Option<Menu>,
     search: &mut SearchState,
     dark: bool,
+    word_wrap: bool,
     actions: &mut Vec<Action>,
 ) {
     let ctx = ui.ctx().clone();
@@ -274,7 +292,7 @@ pub fn show(
 
     // Menu popups (drawn after the bar so they float above it).
     for (menu, rect) in anchors {
-        let spec = entries(menu);
+        let spec = entries(menu, word_wrap);
         let mut open = true;
         let mut m = MaterialMenu::new(egui::Id::unique(("hac_menu", menu as u8)), &mut open)
             .anchor_rect(rect);
@@ -287,7 +305,7 @@ pub fn show(
                     shortcut,
                     ..
                 } => {
-                    let mut it = menu_item(*label).leading_icon(*icon);
+                    let mut it = menu_item(label.clone()).leading_icon(*icon);
                     if let Some(sc) = shortcut {
                         it = it.trailing_text(ctx.format_shortcut(sc));
                     }

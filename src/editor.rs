@@ -1,5 +1,6 @@
-//! The code editor: syntax-coloured monospace text with a sticky
-//! line-number gutter, find-match highlighting and edit commands.
+//! The code editor: syntax-coloured monospace text with a sticky line-number
+//! gutter (change markers included), find-match highlighting, multiple
+//! cursors, auto-indent and bracket pairing.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -9,16 +10,22 @@ use eframe::egui::{
     self,
     text::{CCursor, CCursorRange, LayoutJob},
     text_edit::TextEditState,
-    Align, Align2, Context, FontId, Id, Margin, Rect, Shape, Stroke, Ui,
+    Align, Align2, Color32, Context, Event, FontId, Id, Key, Margin, Modifiers, PointerButton,
+    Pos2, Rect, Shape, Stroke, Ui,
 };
 use egui_material3::ColorRole;
 
 use crate::docs::Doc;
+use crate::editing::{self, Cfg, Cur, Op};
 use crate::highlight::{self, Palette};
 use crate::theme;
 
-const GUTTER_PAD: f32 = 14.0;
+const GUTTER_PAD: f32 = 16.0;
 const MAX_PAINTED_MATCHES: usize = 800;
+
+const ADDED: Color32 = Color32::from_rgb(0x4C, 0xAF, 0x50);
+const MODIFIED: Color32 = Color32::from_rgb(0xF0, 0xA0, 0x30);
+const REMOVED: Color32 = Color32::from_rgb(0xE5, 0x39, 0x35);
 
 /// Edit-menu operations that act on the editor's text and selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,19 +36,23 @@ pub enum EditCommand {
     Copy,
     Paste,
     SelectAll,
+    AddCursorAbove,
+    AddCursorBelow,
 }
 
 pub struct Params<'a> {
     pub font_size: f32,
     pub highlight: bool,
     pub dark: bool,
+    pub word_wrap: bool,
+    pub edit: Cfg,
     /// Find matches as char ranges, and which one is the current one.
     pub matches: &'a [(usize, usize)],
     pub current_match: Option<usize>,
 }
 
 pub struct EditorOutput {
-    /// The text was modified this frame.
+    /// The text was modified this frame (by anything except `Doc::touch` callers).
     pub changed: bool,
     /// 1-based caret position.
     pub line: usize,
@@ -49,6 +60,13 @@ pub struct EditorOutput {
     /// Number of selected characters.
     pub selected: usize,
     pub lines: usize,
+    pub cursors: usize,
+}
+
+enum ExtraUpdate {
+    Keep,
+    Clear,
+    Set(Vec<Cur>, Cur),
 }
 
 pub fn editor_id(doc: &Doc) -> Id {
@@ -66,6 +84,125 @@ pub fn selected_text(ctx: &Context, doc: &Doc) -> Option<String> {
     }
     let (a, b) = (byte_index(&doc.text, lo), byte_index(&doc.text, hi));
     Some(doc.text[a..b].to_owned())
+}
+
+fn range_of(c: Cur) -> CCursorRange {
+    CCursorRange::two(CCursor::new(c.anchor), CCursor::new(c.head))
+}
+
+/// The primary cursor (from egui's widget state) plus the extra cursors.
+fn gather(ctx: &Context, id: Id, doc: &Doc) -> (TextEditState, Vec<Cur>) {
+    let state = TextEditState::load(ctx, id).unwrap_or_default();
+    let end = doc.text.chars().count();
+    let (a, h) = state
+        .cursor
+        .char_range()
+        .map(|r| (r.secondary.index.0, r.primary.index.0))
+        .unwrap_or((end, end));
+    let mut curs = vec![Cur::new(a, h, true)];
+    curs.extend(doc.extra.iter().map(|c| Cur { primary: false, ..*c }));
+    (state, curs)
+}
+
+/// Writes the cursors back: the primary into egui's state, the rest into the doc.
+fn scatter(ctx: &Context, id: Id, doc: &mut Doc, mut state: TextEditState, curs: &[Cur]) {
+    let p = curs.iter().find(|c| c.primary).copied().unwrap_or(curs[0]);
+    state.cursor.set_char_range(Some(range_of(p)));
+    state.store(ctx, id);
+    doc.extra = curs.iter().filter(|c| !c.primary).copied().collect();
+}
+
+fn add_cursor(ctx: &Context, id: Id, doc: &mut Doc, up: bool) {
+    let (state, mut curs) = gather(ctx, id, doc);
+    editing::add_cursor_vertical(&doc.text, &mut curs, up);
+    scatter(ctx, id, doc, state, &curs);
+}
+
+/// Handles typing, Enter, Tab, Backspace/Delete (and arrows while several
+/// cursors exist) ourselves, so every cursor is edited and the editing
+/// helpers (indent, bracket pairing) apply. Returns true if the text changed.
+fn intercept(ctx: &Context, id: Id, doc: &mut Doc, cfg: &Cfg) -> bool {
+    if !ctx.memory(|m| m.has_focus(id)) {
+        return false;
+    }
+    let multi = !doc.extra.is_empty();
+    let mut ops: Vec<Op> = Vec::new();
+    let mut clear_extras = false;
+    let mut copy_selection = false;
+
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match e {
+            Event::Text(s) if !s.is_empty() && !s.chars().any(|c| c.is_control()) => {
+                ops.push(Op::Text(s.clone()));
+                false
+            }
+            Event::Key { key, pressed, modifiers, .. } => {
+                let m: &Modifiers = modifiers;
+                let plain = !m.command && !m.alt && !m.ctrl && !m.mac_cmd;
+                let sel = m.shift;
+                let mut push = |op: Op| {
+                    if *pressed {
+                        ops.push(op);
+                    }
+                    false
+                };
+                match key {
+                    Key::Enter if plain => push(Op::Enter),
+                    Key::Tab if !m.command && !m.alt && !m.ctrl => push(Op::Tab { shift: m.shift }),
+                    Key::Backspace if plain && !m.shift => push(Op::Backspace),
+                    Key::Delete if plain && !m.shift => push(Op::Delete),
+                    Key::ArrowLeft if multi && !m.command && !m.alt => push(Op::Left { sel }),
+                    Key::ArrowRight if multi && !m.command && !m.alt => push(Op::Right { sel }),
+                    Key::ArrowUp if multi && !m.command && !m.alt => push(Op::Up { sel }),
+                    Key::ArrowDown if multi && !m.command && !m.alt => push(Op::Down { sel }),
+                    Key::Home if multi && !m.command => push(Op::Home { sel }),
+                    Key::End if multi && !m.command => push(Op::End { sel }),
+                    Key::Escape if multi => {
+                        clear_extras = true;
+                        true
+                    }
+                    _ => true,
+                }
+            }
+            Event::Paste(s) if multi => {
+                ops.push(Op::Paste(s.replace("\r\n", "\n")));
+                false
+            }
+            Event::Copy if multi => {
+                copy_selection = true;
+                false
+            }
+            Event::Cut if multi => {
+                copy_selection = true;
+                ops.push(Op::Text(String::new()));
+                false
+            }
+            _ => true,
+        });
+    });
+
+    if clear_extras {
+        doc.extra.clear();
+    }
+    if ops.is_empty() && !copy_selection {
+        return false;
+    }
+    let (state, mut curs) = gather(ctx, id, doc);
+    if copy_selection {
+        let t = editing::selected_text(&doc.text, &curs);
+        if !t.is_empty() {
+            ctx.copy_text(t);
+        }
+    }
+    let mut changed = false;
+    for op in &ops {
+        changed |= editing::apply(op, &mut doc.text, &mut curs, cfg);
+    }
+    scatter(ctx, id, doc, state, &curs);
+    if changed {
+        doc.touch();
+    }
+    changed
 }
 
 /// Draws the editor for `doc`, filling the available space.
@@ -91,15 +228,23 @@ pub fn show(
     let font = FontId::monospace(params.font_size);
     let (char_w, row_h) = ctx.fonts_mut(|f| (f.glyph_width(&font, '0'), f.row_height(&font)));
 
-    // Commands and jumps act on the stored text-edit state before the
-    // widget runs, so the widget sees the result this very frame.
+    // Commands, cursor shortcuts and jumps act on the stored text-edit state
+    // before the widget runs, so the widget sees the result this very frame.
     let mut jump_target: Option<usize> = None;
+    let mut edited_by_us = false;
     if let Some(cmd) = command {
-        let edited = apply_command(&ctx, id, &mut doc.text, cmd);
-        ctx.memory_mut(|m| m.request_focus(id));
-        if edited {
-            doc.touch();
+        match cmd {
+            EditCommand::AddCursorAbove => add_cursor(&ctx, id, doc, true),
+            EditCommand::AddCursorBelow => add_cursor(&ctx, id, doc, false),
+            _ => {
+                let edited = apply_command(&ctx, id, &mut doc.text, cmd);
+                if edited {
+                    doc.touch();
+                    edited_by_us = true;
+                }
+            }
         }
+        ctx.memory_mut(|m| m.request_focus(id));
     }
     if let Some(jump) = doc.jump.take() {
         if jump.select {
@@ -109,6 +254,7 @@ pub fn show(
                 CCursor::new(jump.end),
             )));
             state.store(&ctx, id);
+            doc.extra.clear();
         }
         if jump.focus {
             ctx.memory_mut(|m| m.request_focus(id));
@@ -118,6 +264,17 @@ pub fn show(
     if grab_focus {
         ctx.memory_mut(|m| m.request_focus(id));
     }
+    if ctx.memory(|m| m.has_focus(id)) {
+        let m = Modifiers { alt: true, command: true, ..Modifiers::NONE };
+        let (up, down) = ctx.input_mut(|i| (i.consume_key(m, Key::ArrowUp), i.consume_key(m, Key::ArrowDown)));
+        if up {
+            add_cursor(&ctx, id, doc, true);
+        }
+        if down {
+            add_cursor(&ctx, id, doc, false);
+        }
+    }
+    edited_by_us |= intercept(&ctx, id, doc, &params.edit);
 
     // Gutter width follows the number of digits in the last line number.
     let line_count = doc.text.bytes().filter(|b| *b == b'\n').count() + 1;
@@ -125,45 +282,53 @@ pub fn show(
     let gutter_w = digits as f32 * char_w + GUTTER_PAD * 2.0;
 
     // The widest line decides how wide the (non-wrapping) text area is.
-    let max_cols = doc
-        .text
-        .split('\n')
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(0);
+    let max_cols = if params.word_wrap {
+        0
+    } else {
+        doc.text.split('\n').map(|l| l.chars().count()).max().unwrap_or(0)
+    };
 
     let lang = if params.highlight { doc.lang } else { highlight::Lang::None };
     let cache_id = Id::unique(("kiria_hl", doc.id));
+    let diff = doc.line_diff();
+    let extra: Vec<Cur> = doc.extra.clone();
 
     let mut changed = false;
-    let mut info = (0usize, 0usize, 0usize);
+    let mut info = (1usize, 1usize, 0usize);
+    let mut new_extra = ExtraUpdate::Keep;
     let panel_rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(panel_rect, 0.0, c_editor_bg);
 
     egui::ScrollArea::both()
         .id_salt(("kiria_scroll", doc.id))
         .auto_shrink([false, false])
+        .scroll([!params.word_wrap, true])
         .show_viewport(ui, |ui, viewport| {
             let origin = ui.cursor().min;
-            let wanted_w = (max_cols as f32 + 6.0) * char_w + 24.0;
-            let text_w = wanted_w.max(viewport.width() - gutter_w);
+            let text_w = if params.word_wrap {
+                (viewport.width() - gutter_w).max(120.0)
+            } else {
+                ((max_cols as f32 + 6.0) * char_w + 24.0).max(viewport.width() - gutter_w)
+            };
             let rows_to_fill = (viewport.height() / row_h).ceil() as usize;
 
             // Paint slots behind the text: current line, then find matches.
             let line_slot = ui.painter().add(Shape::Noop);
             let match_slot = ui.painter().add(Shape::Noop);
 
-            let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+            let wrap_on = params.word_wrap;
+            let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
                 let text = buf.as_str();
+                let w = if wrap_on { wrap } else { f32::INFINITY };
                 let mut h = DefaultHasher::new();
                 text.hash(&mut h);
-                (lang, pal, params.font_size.to_bits()).hash(&mut h);
+                (lang, pal, params.font_size.to_bits(), w.to_bits()).hash(&mut h);
                 let key = h.finish();
                 let cached = ui.data_mut(|d| d.get_temp::<(u64, Arc<LayoutJob>)>(cache_id));
                 let job = match cached {
                     Some((k, job)) if k == key => job,
                     _ => {
-                        let job = highlight::build_job(text, lang, &pal, &font);
+                        let job = highlight::build_job(text, lang, &pal, &font, w);
                         ui.data_mut(|d| d.insert_temp(cache_id, (key, job.clone())));
                         job
                     }
@@ -191,18 +356,89 @@ pub fn show(
             changed = output.response.response.changed();
             let galley = &output.galley;
             let off = output.galley_pos.to_vec2();
+            let text_rect = output.response.response.rect;
 
-            // Caret position for the status bar.
+            // Primary caret (status bar + current line).
             let caret_rect = output.cursor_range.map(|r| {
-                let lc = galley.layout_from_cursor(r.primary);
-                info = (
-                    lc.row + 1,
-                    lc.column.0 + 1,
-                    r.primary.index.0.abs_diff(r.secondary.index.0),
-                );
-                doc.cursor_char = r.primary.index.0;
+                info = (r.primary.index.0, r.secondary.index.0, 0);
                 galley.pos_from_cursor(r.primary).translate(off)
             });
+
+            // Extra cursors: selections and carets.
+            let mut shapes = Vec::new();
+            for c in &extra {
+                let (lo, hi) = (c.lo(), c.hi());
+                if lo != hi {
+                    let a = galley.pos_from_cursor(CCursor::new(lo)).translate(off);
+                    let b = galley.pos_from_cursor(CCursor::new(hi)).translate(off);
+                    if (a.min.y - b.min.y).abs() < 1.0 {
+                        let r = Rect::from_min_max(a.min, egui::pos2(b.min.x, a.max.y));
+                        shapes.push(Shape::rect_filled(r, 0.0, c_primary.gamma_multiply(0.35)));
+                    } else {
+                        let r = Rect::from_min_max(a.min, egui::pos2(a.min.x + 600.0, a.max.y));
+                        shapes.push(Shape::rect_filled(r, 0.0, c_primary.gamma_multiply(0.35)));
+                    }
+                }
+                let p = galley.pos_from_cursor(CCursor::new(c.head)).translate(off);
+                shapes.push(Shape::line_segment(
+                    [p.left_top(), p.left_bottom()],
+                    Stroke::new(2.0, c_primary),
+                ));
+            }
+            if !shapes.is_empty() {
+                ui.painter().extend(shapes);
+            }
+
+            // Clicking elsewhere drops the extra cursors.
+            let (primary_pressed, mid_pressed, mid_down, pointer) = ui.input(|i| {
+                (
+                    i.pointer.primary_pressed(),
+                    i.pointer.button_pressed(PointerButton::Middle),
+                    i.pointer.button_down(PointerButton::Middle),
+                    i.pointer.interact_pos().or(i.pointer.hover_pos()),
+                )
+            });
+            if primary_pressed && output.response.response.hovered() && !extra.is_empty() {
+                new_extra = ExtraUpdate::Clear;
+            }
+
+            // Middle-button swipe: one cursor per row (column selection).
+            let mid_id = Id::unique(("kiria_mid", doc.id));
+            if mid_pressed {
+                if let Some(p) = pointer.filter(|p| text_rect.contains(*p)) {
+                    ui.data_mut(|d| d.insert_temp(mid_id, p));
+                }
+            }
+            if mid_down {
+                let start: Option<Pos2> = ui.data(|d| d.get_temp(mid_id));
+                if let (Some(start), Some(cur)) = (start, pointer) {
+                    if (cur - start).length() > 4.0 {
+                        let (y0, y1) = (start.y.min(cur.y), start.y.max(cur.y));
+                        let mut ranges: Vec<Cur> = Vec::new();
+                        for placed in &galley.rows {
+                            let ry = output.galley_pos.y + placed.pos.y;
+                            let mid = ry + placed.rect().height() / 2.0;
+                            if mid >= y0 - 1.0 && mid <= y1 + 1.0 {
+                                let at = |x: f32| {
+                                    galley
+                                        .cursor_from_pos(egui::vec2(x - output.galley_pos.x, mid - output.galley_pos.y))
+                                        .index
+                                        .0
+                                };
+                                ranges.push(Cur::new(at(start.x), at(cur.x), false));
+                            }
+                        }
+                        if !ranges.is_empty() {
+                            let pi = if cur.y >= start.y { ranges.len() - 1 } else { 0 };
+                            let mut p = ranges.remove(pi);
+                            p.primary = true;
+                            new_extra = ExtraUpdate::Set(ranges, p);
+                        }
+                    }
+                }
+            } else {
+                ui.data_mut(|d| d.remove::<Pos2>(mid_id));
+            }
 
             // Current-line highlight.
             if let Some(cr) = caret_rect {
@@ -268,22 +504,63 @@ pub fn show(
             );
 
             let num_font = FontId::monospace((params.font_size - 1.0).max(8.0));
-            let mut line_no = 1usize;
-            for placed in &galley.rows {
+            let mut line_idx = 0usize; // 0-based line of the current row
+            let mut first_row_of_line = true;
+            let rows = &galley.rows;
+            for (ri, placed) in rows.iter().enumerate() {
                 let y = output.galley_pos.y + placed.pos.y;
                 let h = placed.rect().height();
                 if y + h >= g_top && y <= g_bottom {
                     let active = caret_rect.is_some_and(|c| (c.min.y - y).abs() < 1.0);
-                    painter.text(
-                        egui::pos2(gutter.right() - GUTTER_PAD, y + h / 2.0),
-                        Align2::RIGHT_CENTER,
-                        line_no.to_string(),
-                        num_font.clone(),
-                        if active { c_num_active } else { c_num },
-                    );
+                    if first_row_of_line {
+                        painter.text(
+                            egui::pos2(gutter.right() - GUTTER_PAD, y + h / 2.0),
+                            Align2::RIGHT_CENTER,
+                            (line_idx + 1).to_string(),
+                            num_font.clone(),
+                            if active { c_num_active } else { c_num },
+                        );
+                    }
+                    if let Some(d) = &diff {
+                        let color = match d.marks.get(line_idx) {
+                            Some(1) => Some(ADDED),
+                            Some(2) => Some(MODIFIED),
+                            _ => None,
+                        };
+                        if let Some(col) = color {
+                            let bar = Rect::from_min_max(
+                                egui::pos2(gutter.right() - 6.0, y),
+                                egui::pos2(gutter.right() - 3.0, y + h),
+                            );
+                            painter.rect_filled(bar, 1.0, col);
+                        }
+                        if first_row_of_line && d.removed.contains(&line_idx) {
+                            let x = gutter.right() - 1.0;
+                            painter.add(Shape::convex_polygon(
+                                vec![egui::pos2(x - 6.0, y - 3.5), egui::pos2(x - 6.0, y + 3.5), egui::pos2(x, y)],
+                                REMOVED,
+                                Stroke::NONE,
+                            ));
+                        }
+                    }
                 }
+                first_row_of_line = placed.ends_with_newline;
                 if placed.ends_with_newline {
-                    line_no += 1;
+                    line_idx += 1;
+                }
+                // A deletion at the very end of the file.
+                if ri + 1 == rows.len() {
+                    if let Some(d) = &diff {
+                        if d.removed.contains(&line_count) && y <= g_bottom {
+                            let x = gutter.right() - 1.0;
+                            let yb = y + h;
+                            painter.add(Shape::convex_polygon(
+                                vec![egui::pos2(x - 6.0, yb - 3.5), egui::pos2(x - 6.0, yb + 3.5), egui::pos2(x, yb)],
+                                REMOVED,
+                                Stroke::NONE,
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -294,12 +571,32 @@ pub fn show(
             }
         });
 
+    // Anything the widget changed itself (undo, OS paste, ...) invalidates extra cursors.
+    if changed && !edited_by_us && !doc.extra.is_empty() {
+        doc.extra.clear();
+    }
+    match new_extra {
+        ExtraUpdate::Keep => {}
+        ExtraUpdate::Clear => doc.extra.clear(),
+        ExtraUpdate::Set(rest, primary) => {
+            let mut st = TextEditState::load(&ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(range_of(primary)));
+            st.store(&ctx, id);
+            doc.extra = rest;
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+    }
+
+    let (cur_char, other, _) = info;
+    doc.cursor_char = cur_char;
+    let (line, col) = doc.line_col(cur_char);
     EditorOutput {
-        changed,
-        line: info.0.max(1),
-        col: info.1.max(1),
-        selected: info.2,
+        changed: changed && !edited_by_us,
+        line,
+        col,
+        selected: cur_char.abs_diff(other),
         lines: line_count,
+        cursors: 1 + doc.extra.len(),
     }
 }
 
@@ -374,6 +671,7 @@ fn apply_command(ctx: &Context, id: Id, text: &mut String, cmd: EditCommand) -> 
             }
             state.set_undoer(undoer);
         }
+        EditCommand::AddCursorAbove | EditCommand::AddCursorBelow => {}
     }
     state.store(ctx, id);
     edited

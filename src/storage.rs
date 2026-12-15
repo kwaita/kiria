@@ -39,6 +39,11 @@ pub struct Settings {
     pub restore_session: bool,
     pub autosave: bool,
     pub autosave_delay_secs: f32,
+    pub tab_spaces: bool,
+    pub tab_width: u8,
+    pub auto_indent: bool,
+    pub auto_pair: bool,
+    pub word_wrap: bool,
 }
 
 impl Default for Settings {
@@ -51,6 +56,11 @@ impl Default for Settings {
             restore_session: true,
             autosave: true,
             autosave_delay_secs: 3.0,
+            tab_spaces: true,
+            tab_width: 4,
+            auto_indent: true,
+            auto_pair: true,
+            word_wrap: false,
         }
     }
 }
@@ -67,6 +77,7 @@ impl Settings {
             .map(|mut s| {
                 s.font_size = s.font_size.clamp(8.0, 40.0);
                 s.autosave_delay_secs = s.autosave_delay_secs.clamp(1.0, 60.0);
+                s.tab_width = s.tab_width.clamp(1, 8);
                 s
             })
             .unwrap_or_default()

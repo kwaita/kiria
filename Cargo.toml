@@ -1,6 +1,6 @@
 [package]
 name = "kiria"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2021"
 description = "Kiria - a small code editor built with egui and Material 3"
 
@@ -11,13 +11,19 @@ eframe = { git = "https://github.com/emilk/egui", default-features = false, feat
     "x11",
     "wayland",
 ] }
-egui_extras = { git = "https://github.com/emilk/egui", default-features = false, features = ["svg"] }
+egui_extras = { git = "https://github.com/emilk/egui", default-features = false, features = ["svg", "image", "file"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+similar = "2"
 egui-material3 = { git = "https://github.com/nikescar/egui-material3", rev = "67d964728e59351408ea8659a6c1f6b5a1f8ec4d" }
 rfd = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+
+[features]
+remote-images = ["egui_extras/http"]
 
 [profile.release]
 opt-level = 3
