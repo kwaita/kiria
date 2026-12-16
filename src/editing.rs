@@ -33,6 +33,14 @@ pub struct Cfg {
     pub auto_indent: bool,
     pub auto_pair: bool,
     pub lang: Lang,
+    /// HTML: typing `>` of an opening tag adds the closing tag.
+    pub html_auto_close: bool,
+    /// HTML: typing `</` completes the closing tag of the innermost open element.
+    pub html_close_on_slash: bool,
+    /// HTML: write void elements as `<br />`.
+    pub html_self_close_void: bool,
+    /// HTML: Enter between `<div>|</div>` opens an indented block.
+    pub html_indent_between: bool,
 }
 
 impl Cfg {
@@ -158,6 +166,145 @@ pub fn apply(op: &Op, text: &mut String, curs: &mut Vec<Cur>, cfg: &Cfg) -> bool
     changed
 }
 
+const VOID_TAGS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+];
+
+/// Name of the innermost element still open just before `upto`.
+fn innermost_open_tag(ch: &[char], upto: usize) -> Option<String> {
+    let mut stack: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < upto {
+        if ch[i] != '<' {
+            i += 1;
+            continue;
+        }
+        let at = |k: usize| ch.get(k).copied().unwrap_or(' ');
+        if at(i + 1) == '!' && at(i + 2) == '-' && at(i + 3) == '-' {
+            let mut k = i + 4;
+            while k + 2 < upto && !(ch[k] == '-' && ch[k + 1] == '-' && ch[k + 2] == '>') {
+                k += 1;
+            }
+            i = k + 3;
+            continue;
+        }
+        if matches!(at(i + 1), '!' | '?' | '%') {
+            while i < upto && ch[i] != '>' {
+                i += 1;
+            }
+            continue;
+        }
+        let closing = at(i + 1) == '/';
+        let ns = i + 1 + closing as usize;
+        let mut ne = ns;
+        while ne < upto && (ch[ne].is_alphanumeric() || matches!(ch[ne], '-' | ':' | '_')) {
+            ne += 1;
+        }
+        if ne == ns || !ch[ns].is_alphabetic() {
+            i += 1;
+            continue;
+        }
+        let name: String = ch[ns..ne].iter().collect::<String>().to_lowercase();
+        // Find the end of the tag, honouring quotes.
+        let mut k = ne;
+        let mut q: Option<char> = None;
+        while k < upto {
+            match (q, ch[k]) {
+                (Some(x), c) if c == x => q = None,
+                (None, c @ ('"' | '\'')) => q = Some(c),
+                (None, '>') => break,
+                _ => {}
+            }
+            k += 1;
+        }
+        if k >= upto {
+            return stack.pop(); // inside an unfinished tag: ignore it
+        }
+        let self_closed = ch[k - 1] == '/';
+        if closing {
+            if let Some(p) = stack.iter().rposition(|n| *n == name) {
+                stack.truncate(p);
+            }
+        } else if !self_closed && !VOID_TAGS.contains(&name.as_str()) {
+            stack.push(name);
+        }
+        i = k + 1;
+    }
+    stack.pop()
+}
+
+/// HTML-only typing helpers: auto-close `<tag>` and complete `</`.
+fn html_close_logic(ch: &mut Vec<char>, c: Cur, typed: char, cfg: &Cfg) -> Option<(Cur, isize, bool)> {
+    let pos = c.lo();
+    match typed {
+        '>' if cfg.html_auto_close => {
+            // Walk back to the '<' of this tag (not past another '<' or '>').
+            let mut s = pos;
+            while s > 0 && pos - s < 4000 {
+                match ch[s - 1] {
+                    '<' => break,
+                    '>' | '\n' if ch[s - 1] == '>' => return None,
+                    _ => s -= 1,
+                }
+            }
+            if s == 0 || ch[s - 1] != '<' {
+                return None;
+            }
+            let inner: String = ch[s..pos].iter().collect();
+            let first = inner.chars().next()?;
+            if !first.is_alphabetic() || inner.ends_with('/') {
+                return None;
+            }
+            let name: String = inner
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | ':' | '_'))
+                .collect::<String>()
+                .to_lowercase();
+            // Inside an attribute value (odd number of quotes)? Then '>' is plain text.
+            let quotes = inner.chars().filter(|c| *c == '"').count() % 2 + inner.chars().filter(|c| *c == '\'').count() % 2;
+            if quotes > 0 {
+                return None;
+            }
+            if VOID_TAGS.contains(&name.as_str()) {
+                if cfg.html_self_close_void {
+                    let ins: Vec<char> = if inner.ends_with(' ') { "/>".chars().collect() } else { " />".chars().collect() };
+                    replace(ch, pos, pos, &ins);
+                    return Some((caret(pos + ins.len(), c.primary), ins.len() as isize, true));
+                }
+                return None;
+            }
+            // Already closed right here? (`<div>|</div>`)
+            let close: Vec<char> = format!("</{name}>").chars().collect();
+            if ch.get(pos..pos + close.len()).is_some_and(|w| w == close.as_slice()) {
+                return None;
+            }
+            let mut ins = vec!['>'];
+            ins.extend(&close);
+            replace(ch, pos, pos, &ins);
+            Some((caret(pos + 1, c.primary), ins.len() as isize, true))
+        }
+        '/' if cfg.html_close_on_slash && pos > 0 && ch[pos - 1] == '<' => {
+            let name = innermost_open_tag(ch, pos - 1)?;
+            let mut ins: Vec<char> = vec!['/'];
+            ins.extend(name.chars());
+            if ch.get(pos) != Some(&'>') {
+                ins.push('>');
+            }
+            let caret_at = pos + 1 + name.chars().count() + 1;
+            // An auto-inserted `</name>` already follows the caret: reuse it.
+            let existing: Vec<char> = format!("</{name}>").chars().collect();
+            let skip = if ch.get(pos..pos + existing.len()).is_some_and(|w| w == existing.as_slice()) {
+                existing.len()
+            } else {
+                0
+            };
+            replace(ch, pos, pos + skip, &ins);
+            Some((caret(caret_at, c.primary), ins.len() as isize - skip as isize, true))
+        }
+        _ => None,
+    }
+}
+
 fn caret(pos: usize, primary: bool) -> Cur {
     Cur::new(pos, pos, primary)
 }
@@ -169,6 +316,11 @@ fn edit_one(op: &Op, ch: &mut Vec<char>, c: Cur, cfg: &Cfg) -> (Cur, isize, bool
     match op {
         Op::Text(s) | Op::Paste(s) => {
             let chars: Vec<char> = s.chars().collect();
+            if let (Op::Text(_), Lang::Html, 1, true) = (op, cfg.lang, chars.len(), lo == hi) {
+                if let Some(r) = html_close_logic(ch, c, chars[0], cfg) {
+                    return r;
+                }
+            }
             if let (Op::Text(_), true, 1) = (op, cfg.auto_pair, chars.len()) {
                 if let Some(r) = pair_logic(ch, c, chars[0]) {
                     return r;
@@ -194,12 +346,17 @@ fn edit_one(op: &Op, ch: &mut Vec<char>, c: Cur, cfg: &Cfg) -> (Cur, isize, bool
                     p -= 1;
                 }
                 let prev = if p > ls { Some(ch[p - 1]) } else { None };
-                let opener = matches!(prev, Some('{' | '[' | '(')) || (cfg.lang == Lang::Python && prev == Some(':'));
+                let between_tags = cfg.lang == Lang::Html
+                    && cfg.html_indent_between
+                    && prev == Some('>')
+                    && ch.get(hi) == Some(&'<')
+                    && ch.get(hi + 1) == Some(&'/');
+                let opener = matches!(prev, Some('{' | '[' | '(')) || (cfg.lang == Lang::Python && prev == Some(':')) || between_tags;
                 if opener {
                     ins.extend(cfg.unit());
                     caret_off = ins.len();
                     let next = ch.get(hi).copied();
-                    if prev.and_then(closer_of).is_some() && next == prev.and_then(closer_of) {
+                    if between_tags || (prev.and_then(closer_of).is_some() && next == prev.and_then(closer_of)) {
                         ins.push('\n');
                         ins.extend(&indent);
                     }
@@ -429,7 +586,65 @@ mod tests {
     use super::*;
 
     fn cfg() -> Cfg {
-        Cfg { tab_spaces: true, tab_width: 4, auto_indent: true, auto_pair: true, lang: Lang::None }
+        Cfg {
+            tab_spaces: true,
+            tab_width: 4,
+            auto_indent: true,
+            auto_pair: true,
+            lang: Lang::None,
+            html_auto_close: true,
+            html_close_on_slash: true,
+            html_self_close_void: false,
+            html_indent_between: true,
+        }
+    }
+    fn html() -> Cfg {
+        Cfg { lang: Lang::Html, ..cfg() }
+    }
+    fn run_html(op: Op, text: &str, at_pos: usize, cf: Cfg) -> (String, usize) {
+        let mut t = text.to_owned();
+        let mut c = vec![caret(at_pos, true)];
+        apply(&op, &mut t, &mut c, &cf);
+        (t, c[0].lo())
+    }
+
+    #[test]
+    fn html_auto_closes_tags() {
+        let (t, p) = run_html(Op::Text(">".into()), "<div class=\"a\"", 14, html());
+        assert_eq!(t, "<div class=\"a\"></div>");
+        assert_eq!(p, 15);
+        // Void elements, closing tags, comments and existing closers are left alone.
+        assert_eq!(run_html(Op::Text(">".into()), "<br", 3, html()).0, "<br>");
+        assert_eq!(run_html(Op::Text(">".into()), "</div", 5, html()).0, "</div>");
+        assert_eq!(run_html(Op::Text(">".into()), "<div</div>", 4, html()).0.matches("</div>").count(), 1);
+        assert_eq!(run_html(Op::Text(">".into()), "a > b", 3, html()).0, "a >> b");
+        assert_eq!(run_html(Op::Text(">".into()), "<a href=\"x", 10, html()).0, "<a href=\"x>");
+        // Off switch and other languages.
+        assert_eq!(run_html(Op::Text(">".into()), "<p", 2, Cfg { html_auto_close: false, ..html() }).0, "<p>");
+        assert_eq!(run_html(Op::Text(">".into()), "<p", 2, cfg()).0, "<p>");
+        // <br /> style.
+        assert_eq!(run_html(Op::Text(">".into()), "<br", 3, Cfg { html_self_close_void: true, ..html() }).0, "<br />");
+    }
+
+    #[test]
+    fn html_completes_closing_tag_after_slash() {
+        let (t, p) = run_html(Op::Text("/".into()), "<ul><li>a<", 10, html());
+        assert_eq!(t, "<ul><li>a</li>");
+        assert_eq!(p, 14);
+        let (t, _) = run_html(Op::Text("/".into()), "<div><br><p>x</p><", 18, html());
+        assert_eq!(t, "<div><br><p>x</p></div>");
+        assert_eq!(run_html(Op::Text("/".into()), "<", 1, html()).0, "</");
+        // The closer that auto-close added is reused, not doubled.
+        let (t, p) = run_html(Op::Text("/".into()), "<b>x<</b>", 5, html());
+        assert_eq!(t, "<b>x</b>");
+        assert_eq!(p, 8);
+    }
+
+    #[test]
+    fn html_enter_between_tags_indents() {
+        let (t, p) = run_html(Op::Enter, "<div></div>", 5, html());
+        assert_eq!(t, "<div>\n    \n</div>");
+        assert_eq!(p, 10);
     }
     fn run(op: Op, text: &str, curs: Vec<Cur>) -> (String, Vec<Cur>) {
         let mut t = text.to_owned();

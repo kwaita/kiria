@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::diagnostics::Diag;
 use crate::diff::{self, LineDiff};
 use crate::editing::Cur;
 use crate::highlight::Lang;
@@ -48,9 +49,12 @@ pub struct Doc {
     pub cursor_char: usize,
     /// The text as it was when the file was opened (for change markers).
     pub baseline: Option<String>,
+    /// The file as it is at Git's HEAD; preferred over `baseline` when set.
+    pub git_base: Option<String>,
     /// Extra cursors besides the one egui's text widget owns.
     pub extra: Vec<Cur>,
     diff: Option<(u64, usize, Arc<LineDiff>)>,
+    pub diag: Option<(u64, usize, Arc<Vec<Diag>>)>,
     pub pos_cache: Option<(usize, u64, (usize, usize))>,
 }
 
@@ -73,8 +77,10 @@ impl Doc {
             recovery_key: storage::new_recovery_key(id),
             cursor_char: 0,
             baseline: None,
+            git_base: None,
             extra: Vec::new(),
             diff: None,
+            diag: None,
             pos_cache: None,
         }
     }
@@ -147,6 +153,7 @@ impl Doc {
         }
         self.path = Some(path.to_path_buf());
         self.lang = Lang::from_path(Some(path));
+        self.diag = None;
         self.dirty = false;
         self.last_edit = None;
         self.snapshot_rev = None;
@@ -154,9 +161,62 @@ impl Doc {
         Ok(())
     }
 
+    /// Sets what the gutter markers compare against (HEAD text from Git).
+    pub fn set_git_base(&mut self, base: Option<String>) {
+        if self.git_base != base {
+            self.git_base = base;
+            self.diff = None;
+        }
+    }
+
+    /// Re-reads the file from disk, dropping unsaved edits.
+    pub fn reload_from_disk(&mut self) -> io::Result<()> {
+        let path = self.path.clone().ok_or_else(|| io::Error::other("no path"))?;
+        let raw = String::from_utf8(fs::read(&path)?).map_err(|_| io::Error::other("not a UTF-8 text file"))?;
+        self.crlf = raw.contains("\r\n");
+        self.text = if self.crlf { raw.replace("\r\n", "\n") } else { raw };
+        self.baseline = Some(self.text.clone());
+        self.extra.clear();
+        self.dirty = false;
+        self.last_edit = None;
+        self.snapshot_rev = None;
+        self.rev += 1;
+        self.diff = None;
+        self.diag = None;
+        storage::recovery_remove(&self.recovery_key);
+        Ok(())
+    }
+
+    /// Trims trailing whitespace and/or guarantees a final newline.
+    /// Returns true when the text changed.
+    pub fn normalize_for_save(&mut self, trim: bool, final_newline: bool) -> bool {
+        let mut out = if trim {
+            let mut o = String::with_capacity(self.text.len());
+            for (i, line) in self.text.split('\n').enumerate() {
+                if i > 0 {
+                    o.push('\n');
+                }
+                o.push_str(line.trim_end_matches([' ', '\t']));
+            }
+            o
+        } else {
+            self.text.clone()
+        };
+        if final_newline && !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if out == self.text {
+            return false;
+        }
+        self.text = out;
+        self.extra.clear();
+        self.touch();
+        true
+    }
+
     /// Line changes against the baseline (cached per revision).
     pub fn line_diff(&mut self) -> Option<Arc<LineDiff>> {
-        let base = self.baseline.as_ref()?;
+        let base = self.git_base.as_ref().or(self.baseline.as_ref())?;
         let key = (self.rev, self.text.len());
         if let Some((r, l, d)) = &self.diff {
             if (*r, *l) == key {
@@ -166,6 +226,38 @@ impl Doc {
         let d = Arc::new(diff::compute(base, &self.text));
         self.diff = Some((key.0, key.1, d.clone()));
         Some(d)
+    }
+
+    /// Syntax problems (char offsets), cached per revision.
+    pub fn diagnostics(&mut self, lang: Lang) -> Arc<Vec<Diag>> {
+        let key = (self.rev, self.text.len());
+        if let Some((r, l, d)) = &self.diag {
+            if (*r, *l) == key {
+                return d.clone();
+            }
+        }
+        let mut v = if self.text.len() > 600_000 { Vec::new() } else { crate::diagnostics::check(lang, &self.text) };
+        v.sort_by_key(|d| d.start);
+        v.truncate(200);
+        if !v.is_empty() {
+            // Byte offsets -> char offsets, in one pass.
+            let mut map = vec![0usize; self.text.len() + 1];
+            let mut n = 0;
+            for (i, c) in self.text.char_indices() {
+                for k in 0..c.len_utf8() {
+                    map[i + k] = n;
+                }
+                n += 1;
+            }
+            map[self.text.len()] = n;
+            for d in &mut v {
+                d.start = map[d.start.min(self.text.len())];
+                d.end = map[d.end.min(self.text.len())].max(d.start);
+            }
+        }
+        let a = Arc::new(v);
+        self.diag = Some((key.0, key.1, a.clone()));
+        a
     }
 
     /// 1-based (line, column) of char index `idx`, cached.

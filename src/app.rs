@@ -24,6 +24,9 @@ use crate::md;
 use crate::editor::{self, EditCommand};
 use crate::explorer::{id_of, Explorer};
 use crate::find::FindState;
+use crate::git;
+use crate::media::{self, Media};
+use crate::gitview::{self, GitAct, GitState, OpDone, Touched};
 use crate::palette::{self, PaletteState};
 use crate::search::{SearchState, Target};
 use crate::storage::{self, Session, SessionDoc, Settings, WindowState};
@@ -36,6 +39,9 @@ use crate::topbar::{self, Action, Menu};
 enum SettingsTab {
     Appearance,
     Editor,
+    Languages,
+    SourceControl,
+    Media,
     Files,
     About,
 }
@@ -74,6 +80,8 @@ enum Dialog {
     ConfirmClose(u64),
     ConfirmQuit,
     ConfirmDelete(PathBuf),
+    /// Discard git changes: one file, or `None` for everything.
+    ConfirmDiscard(Option<git::Change>),
     Prompt(Prompt),
     /// Unsaved work found after a crash.
     Recover,
@@ -150,6 +158,11 @@ pub struct App {
     cursor_count: usize,
     panes: layout::Layout,
     side_tab: SideTab,
+    git: GitState,
+    media: Vec<Media>,
+    sync: HashMap<u64, ScrollSync>,
+    /// Syntax problem under the caret (shown in the status bar).
+    problem: Option<String>,
     drag: Option<DragTab>,
     pane_rects: HashMap<PaneId, Rect>,
     queued: Vec<Action>,
@@ -193,6 +206,10 @@ impl App {
             cursor_count: 1,
             panes: layout::Layout::new(),
             side_tab: SideTab::Explorer,
+            git: GitState::new(),
+            media: Vec::new(),
+            sync: HashMap::new(),
+            problem: None,
             drag: None,
             pane_rects: HashMap::new(),
             queued: Vec::new(),
@@ -256,12 +273,67 @@ impl App {
                 self.activate(i);
             }
         }
+        self.restore_layout(s);
+    }
+
+    /// Puts the tabs back into the split panes they were in.
+    fn restore_layout(&mut self, s: &Session) {
+        let Some(node) = &s.layout else { return };
+        let mut media_paths = Vec::new();
+        collect_media(node, &mut media_paths);
+        for p in media_paths {
+            if Path::new(&p).is_file() {
+                self.add_media(Path::new(&p), false);
+            }
+        }
+        let docs = &self.docs;
+        let media = &self.media;
+        let resolve = |t: &storage::SessionTab| -> Option<Tab> {
+            let find = |p: &str| docs.iter().find(|d| d.path.as_deref() == Some(Path::new(p))).map(|d| d.id);
+            match t {
+                storage::SessionTab::Doc(p) => find(p).map(Tab::Doc),
+                storage::SessionTab::Preview(p) => find(p).map(Tab::Preview),
+                storage::SessionTab::Media(p) => {
+                    media.iter().find(|m| m.path == Path::new(p)).map(|m| Tab::Media(m.id))
+                }
+            }
+        };
+        let Some(mut lay) = layout::Layout::from_session(node, s.focused_pane, &resolve) else { return };
+        // Documents that were open but are in no saved pane go to the focused one.
+        let placed: Vec<u64> = lay.panes.iter().flat_map(|p| p.tabs.iter().map(|t| t.doc_id())).collect();
+        let focus = lay.focused;
+        for d in &self.docs {
+            if d.path.is_some() && !placed.contains(&d.id) {
+                if let Some(p) = lay.pane_mut(focus) {
+                    p.tabs.push(Tab::Doc(d.id));
+                }
+            }
+        }
+        self.panes = lay;
+        self.sync_active();
+        self.focus_editor = true;
     }
 
     fn build_session(&self) -> Session {
         let with_path: Vec<&Doc> = self.docs.iter().filter(|d| d.path.is_some()).collect();
         let active_id = self.docs.get(self.active).map(|d| d.id);
+        let path_of = |t: Tab| -> Option<String> {
+            if let Tab::Media(id) = t {
+                return self.media.iter().find(|m| m.id == id).map(|m| m.path.to_string_lossy().into_owned());
+            }
+            self.docs
+                .iter()
+                .find(|d| d.id == t.doc_id())
+                .and_then(|d| d.path.as_ref())
+                .map(|p| p.to_string_lossy().into_owned())
+        };
+        let (layout, focused_pane) = match self.panes.to_session(&path_of) {
+            Some((n, f)) => (Some(n), f),
+            None => (None, 0),
+        };
         Session {
+            layout,
+            focused_pane,
             root: self
                 .explorer
                 .root
@@ -326,6 +398,8 @@ impl App {
                     if let Err(e) = self.docs[i].save_to(&path) {
                         self.docs[i].last_edit = None;
                         self.say(format!("Autosave failed: {e}"));
+                    } else {
+                        self.git.poke();
                     }
                 }
             }
@@ -439,7 +513,45 @@ impl App {
         }
     }
 
+    /// Opens an image / audio file in its own tab. `place` puts the tab in the focused pane.
+    fn add_media(&mut self, path: &Path, place: bool) -> u64 {
+        if let Some(m) = self.media.iter().find(|m| m.path == path) {
+            let id = m.id;
+            if place {
+                self.show_media_tab(id);
+            }
+            return id;
+        }
+        let id = self.alloc_id();
+        let item = Media::new(id, path, self.settings.media_volume, self.settings.media_autoplay);
+        self.media.push(item);
+        if place {
+            self.show_media_tab(id);
+        }
+        id
+    }
+
+    fn show_media_tab(&mut self, id: u64) {
+        let pane = self.panes.find_tab(Tab::Media(id)).map(|(p, _)| p).unwrap_or(self.panes.focused);
+        self.panes.show_in(pane, Tab::Media(id));
+        self.panes.focused = pane;
+        self.sync_active();
+    }
+
+    fn close_media(&mut self, id: u64) {
+        self.panes.remove_tab(Tab::Media(id));
+        if let Some(i) = self.media.iter().position(|m| m.id == id) {
+            self.media[i].stop();
+            self.media.remove(i);
+        }
+        self.sync_active();
+    }
+
     fn open_path(&mut self, path: &Path) {
+        if media::kind_of(path).is_some() {
+            self.add_media(path, true);
+            return;
+        }
         if let Some(i) = self
             .docs
             .iter()
@@ -469,6 +581,13 @@ impl App {
 
     /// Opens `path` in a new pane to the right of the focused one (Alt+click).
     fn open_split(&mut self, path: &Path) {
+        if media::kind_of(path).is_some() {
+            let id = self.add_media(path, false);
+            let from = self.panes.focused;
+            self.panes.drop_tab(from, layout::Zone::Right, Tab::Media(id));
+            self.sync_active();
+            return;
+        }
         if self.docs.is_empty() {
             self.open_path(path);
             return;
@@ -501,9 +620,12 @@ impl App {
         let Some(path) = self.docs.get(index).and_then(|d| d.path.clone()) else {
             return self.save_doc_as(index);
         };
+        let (trim, nl) = (self.settings.trim_trailing_whitespace, self.settings.ensure_final_newline);
+        self.docs[index].normalize_for_save(trim, nl);
         let result = self.docs[index].save_to(&path);
         match result {
             Ok(()) => {
+                self.git.poke();
                 let name = self.docs[index].name();
                 self.say(format!("Saved {name}"));
                 true
@@ -543,6 +665,7 @@ impl App {
                 {
                     self.explorer.refresh();
                 }
+                self.git.poke();
                 if index == self.active {
                     self.explorer.reveal(Some(&path));
                 }
@@ -583,6 +706,241 @@ impl App {
 
     fn has_unsaved(&self) -> bool {
         self.docs.iter().any(|d| d.dirty)
+    }
+
+    /// Is document `did` shown with its preview in two different panes?
+    fn live_pair(&self, did: u64) -> bool {
+        if !self.settings.md_sync_scroll {
+            return false;
+        }
+        match (self.panes.find_tab(Tab::Doc(did)), self.panes.find_tab(Tab::Preview(did))) {
+            (Some((pa, ia)), Some((pb, ib))) => {
+                pa != pb
+                    && self.panes.pane(pa).is_some_and(|p| p.active == ia)
+                    && self.panes.pane(pb).is_some_and(|p| p.active == ib)
+            }
+            _ => false,
+        }
+    }
+
+    // ------------------------------------------------------------------ git
+
+    /// The folder Git is asked about: the open folder, else the active file's.
+    fn git_dir(&self) -> Option<PathBuf> {
+        self.explorer.root.clone().or_else(|| {
+            self.docs
+                .get(self.active)
+                .and_then(|d| d.path.as_deref())
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+    }
+
+    /// Collects finished git work and starts the next refresh.
+    fn git_tick(&mut self, ctx: &egui::Context) {
+        let (snap, done) = self.git.poll();
+        if let Some(s) = snap {
+            for d in &mut self.docs {
+                let base = d.path.as_ref().and_then(|p| s.baselines.get(p)).cloned().flatten();
+                d.set_git_base(base);
+            }
+        }
+        if let Some(d) = done {
+            match d.result {
+                Ok(m) => self.say(m),
+                Err(e) => self.say(e),
+            }
+            let root = self.git.root().map(Path::to_path_buf);
+            match d.touched {
+                Touched::Nothing => {}
+                Touched::Discarded(list) => {
+                    self.reload_where(|p| list.iter().any(|x| same_file(x, p)), true);
+                }
+                Touched::DiscardedAll => {
+                    if let Some(r) = root {
+                        self.reload_where(|p| same_file_under(&r, p), true);
+                    }
+                }
+                Touched::External => self.reload_where(|_| true, false),
+            }
+        }
+        let docs: Vec<PathBuf> = self.docs.iter().filter_map(|d| d.path.clone()).collect();
+        let base = self.settings.git_refresh_secs;
+        let secs = if self.side_tab == SideTab::Git { base } else { (base * 3.0).max(8.0) };
+        let dir = self.git_dir();
+        self.git.maybe_refresh(
+            ctx,
+            dir,
+            docs,
+            Duration::from_secs_f32(secs),
+            self.settings.git_history_limit as usize,
+        );
+    }
+
+    /// Re-reads open files from disk. `force` also drops unsaved edits and
+    /// closes the tab of a file that no longer exists.
+    fn reload_where(&mut self, pick: impl Fn(&Path) -> bool, force: bool) {
+        let mut gone = Vec::new();
+        for i in 0..self.docs.len() {
+            let Some(p) = self.docs[i].path.clone() else { continue };
+            if !pick(&p) || (!force && self.docs[i].dirty) {
+                continue;
+            }
+            if !p.exists() {
+                if force {
+                    gone.push(self.docs[i].id);
+                }
+                continue;
+            }
+            if !force {
+                let same = fs::read_to_string(&p)
+                    .is_ok_and(|t| t.replace("\r\n", "\n") == self.docs[i].text);
+                if same {
+                    continue;
+                }
+            }
+            let cursor = self.docs[i].cursor_char;
+            if self.docs[i].reload_from_disk().is_ok() {
+                let c = cursor.min(self.docs[i].text.chars().count());
+                self.docs[i].jump = Some(Jump { start: c, end: c, select: true, focus: false });
+            }
+        }
+        for id in gone {
+            if let Some(i) = self.docs.iter().position(|d| d.id == id) {
+                self.docs[i].dirty = false;
+                self.close_doc(i);
+            }
+        }
+    }
+
+    fn git_act(&mut self, ctx: &egui::Context, act: GitAct) {
+        match act {
+            GitAct::Open(p) => self.open_path(&p),
+            GitAct::Refresh => self.git.poke(),
+            GitAct::Init => {
+                let Some(dir) = self.git_dir() else { return };
+                self.git.start_op(ctx, "Initializing…", move || OpDone {
+                    result: git::init(&dir),
+                    touched: Touched::Nothing,
+                    clear_message: false,
+                });
+            }
+            GitAct::DiscardFile(ch) => {
+                if self.settings.git_confirm_discard {
+                    self.dialog = Some(Dialog::ConfirmDiscard(Some(ch)));
+                } else {
+                    self.perform_discard(ctx, Some(ch));
+                }
+            }
+            GitAct::DiscardAll => {
+                if self.settings.git_confirm_discard {
+                    self.dialog = Some(Dialog::ConfirmDiscard(None));
+                } else {
+                    self.perform_discard(ctx, None);
+                }
+            }
+            other => {
+                let Some(root) = self.git.root().map(Path::to_path_buf) else { return };
+                match other {
+                    GitAct::Commit | GitAct::CommitPush => {
+                        let msg = self.git.message.trim().to_string();
+                        if msg.is_empty() {
+                            self.say("Write a commit message first");
+                            return;
+                        }
+                        // Commit what the editor shows, not what was last on disk.
+                        for i in 0..self.docs.len() {
+                            let d = &self.docs[i];
+                            if let (true, Some(p)) = (d.dirty, d.path.clone()) {
+                                if same_file_under(&root, &p) {
+                                    let _ = self.docs[i].save_to(&p);
+                                }
+                            }
+                        }
+                        let push = matches!(other, GitAct::CommitPush);
+                        self.git.start_op(
+                            ctx,
+                            if push { "Committing & pushing…" } else { "Committing…" },
+                            move || {
+                                if let Err(e) = git::commit(&root, &msg) {
+                                    return OpDone { result: Err(e), touched: Touched::Nothing, clear_message: false };
+                                }
+                                let result = if push {
+                                    git::push(&root)
+                                        .map(|_| "Committed and pushed".to_string())
+                                        .map_err(|e| format!("Committed, but the push failed: {e}"))
+                                } else {
+                                    Ok("Committed".to_string())
+                                };
+                                OpDone { result, touched: Touched::Nothing, clear_message: true }
+                            },
+                        );
+                    }
+                    GitAct::Push => {
+                        self.git.start_op(ctx, "Pushing…", move || OpDone {
+                            result: git::push(&root),
+                            touched: Touched::Nothing,
+                            clear_message: false,
+                        });
+                    }
+                    GitAct::Pull => {
+                        self.git.start_op(ctx, "Pulling…", move || OpDone {
+                            result: git::pull(&root),
+                            touched: Touched::External,
+                            clear_message: false,
+                        });
+                    }
+                    GitAct::Fetch => {
+                        self.git.start_op(ctx, "Fetching…", move || OpDone {
+                            result: git::fetch(&root),
+                            touched: Touched::Nothing,
+                            clear_message: false,
+                        });
+                    }
+                    GitAct::Undo => {
+                        self.git.start_op(ctx, "Undoing…", move || OpDone {
+                            result: git::undo_last_commit(&root),
+                            touched: Touched::Nothing,
+                            clear_message: false,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn perform_discard(&mut self, ctx: &egui::Context, target: Option<git::Change>) {
+        let Some(root) = self.git.root().map(Path::to_path_buf) else { return };
+        let has_commits = self.git.snap.has_commits;
+        // Keep autosave from writing the edits back while git resets the files.
+        for d in &mut self.docs {
+            let hit = d.path.as_deref().is_some_and(|p| match &target {
+                Some(ch) => same_file(&root.join(&ch.path), p),
+                None => same_file_under(&root, p),
+            });
+            if hit {
+                d.last_edit = None;
+            }
+        }
+        match target {
+            Some(ch) => {
+                let abs = root.join(&ch.path);
+                self.git.start_op(ctx, "Discarding…", move || OpDone {
+                    result: git::discard_file(&root, &ch, has_commits),
+                    touched: Touched::Discarded(vec![abs]),
+                    clear_message: false,
+                });
+            }
+            None => {
+                self.git.start_op(ctx, "Discarding…", move || OpDone {
+                    result: git::discard_all(&root, has_commits),
+                    touched: Touched::DiscardedAll,
+                    clear_message: false,
+                });
+            }
+        }
     }
 
     // ------------------------------------------------------ file operations
@@ -714,6 +1072,9 @@ impl App {
             theme::apply(ctx, now.0, now.1);
             self.applied_theme = now;
         }
+        if (ctx.zoom_factor() - self.settings.ui_scale).abs() > 0.001 {
+            ctx.set_zoom_factor(self.settings.ui_scale);
+        }
     }
 
     fn open_find(&mut self, ctx: &egui::Context, replace: bool) {
@@ -779,6 +1140,7 @@ impl App {
                 }
             }
             Action::CloseTab => match self.panes.active_tab() {
+                Some(Tab::Media(id)) => self.close_media(id),
                 Some(Tab::Preview(_)) => {
                     if let Some(t) = self.panes.active_tab() {
                         self.panes.remove_tab(t);
@@ -795,6 +1157,22 @@ impl App {
                 self.settings.word_wrap = !self.settings.word_wrap;
                 let on = self.settings.word_wrap;
                 self.say(format!("Word wrap {}", if on { "on" } else { "off" }));
+            }
+            Action::LivePreview => {
+                let Some(doc) = self.docs.get(self.active) else { return };
+                if doc.lang != crate::highlight::Lang::Markdown {
+                    self.say("Open a Markdown (.md) file to preview it");
+                    return;
+                }
+                let id = doc.id;
+                let Some((editor_pane, _)) = self.panes.find_tab(Tab::Doc(id)) else { return };
+                if self.panes.find_tab(Tab::Preview(id)).is_none() {
+                    self.panes.drop_tab(editor_pane, layout::Zone::Right, Tab::Preview(id));
+                }
+                // Keep typing in the editor, not in the preview.
+                self.panes.focused = editor_pane;
+                self.sync_active();
+                self.focus_editor = true;
             }
             Action::PreviewMarkdown => {
                 let Some(doc) = self.docs.get(self.active) else { return };
@@ -917,6 +1295,7 @@ impl App {
         // More specific shortcuts first (Ctrl+Shift+S before Ctrl+S).
         let table = [
             (topbar::SC_PREVIEW, Action::PreviewMarkdown),
+            (topbar::SC_LIVE_PREVIEW, Action::LivePreview),
             (topbar::SC_PALETTE, Action::Palette),
             (topbar::SC_FIND_FILES, Action::FindInFiles),
             (topbar::SC_SAVE_AS, Action::SaveAs),
@@ -994,6 +1373,46 @@ fn draw_petals(ui: &egui::Ui, rect: Rect, t: f32) {
         let alpha = 0.55 + hash(i, 11) * 0.4;
         painter.add(egui::Shape::convex_polygon(pts, base.gamma_multiply(alpha), egui::Stroke::NONE));
     }
+}
+
+/// Keeps an editor and its live preview scrolled to the same place.
+#[derive(Default)]
+struct ScrollSync {
+    e_frac: f32,
+    e_max: f32,
+    p_frac: f32,
+    p_max: f32,
+    /// A scroll position (from the editor?, fraction) the other side has yet to follow.
+    pending: Option<(bool, f32)>,
+}
+
+fn collect_media(n: &storage::SessionNode, out: &mut Vec<String>) {
+    match n {
+        storage::SessionNode::Pane { tabs, .. } => {
+            for t in tabs {
+                if let storage::SessionTab::Media(p) = t {
+                    out.push(p.clone());
+                }
+            }
+        }
+        storage::SessionNode::Split { a, b, .. } => {
+            collect_media(a, out);
+            collect_media(b, out);
+        }
+    }
+}
+
+fn canon(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Same file, even through symlinks or `..` (the file need not exist any more).
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b || canon(a) == canon(b)
+}
+
+fn same_file_under(root: &Path, p: &Path) -> bool {
+    canon(p).starts_with(canon(root))
 }
 
 fn first_leaf(n: &Node) -> PaneId {
@@ -1074,30 +1493,11 @@ impl App {
         ui.add_space(2.0);
 
         if self.side_tab == SideTab::Git {
-            let muted = theme::color(&ctx, ColorRole::OnSurfaceVariant);
-            ui.add_space(40.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    RichText::new(material_symbol_text("fork_right"))
-                        .size(40.0)
-                        .color(muted),
-                );
-                ui.add_space(8.0);
-                ui.label(RichText::new("Source Control").size(16.0).strong());
-                ui.add_space(4.0);
-                ui.label(RichText::new("To implement").color(muted));
-                ui.add_space(14.0);
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(
-                        "Git is not built in yet. Meanwhile the editor marks changed lines next to the line numbers (compared with the file as it was when you opened it).",
-                    )
-                    .size(12.5)
-                    .color(muted),
-                );
-            });
+            let has_dir = self.git_dir().is_some();
+            let acts = gitview::ui(ui, &mut self.git, has_dir);
+            for a in acts {
+                self.git_act(&ctx, a);
+            }
             return;
         }
 
@@ -1240,9 +1640,13 @@ impl App {
     // ------------------------------------------------------------------ panes
 
     fn tab_title(&self, tab: Tab) -> (String, bool) {
+        if let Tab::Media(id) = tab {
+            return (self.media.iter().find(|m| m.id == id).map(|m| m.name()).unwrap_or_default(), false);
+        }
         let doc = self.docs.iter().find(|d| d.id == tab.doc_id());
         let name = doc.map(|d| d.name()).unwrap_or_default();
         match tab {
+            Tab::Media(_) => (name, false),
             Tab::Doc(_) => (name, doc.is_some_and(|d| d.dirty)),
             Tab::Preview(_) => (format!("Preview: {name}"), false),
         }
@@ -1281,7 +1685,7 @@ impl App {
                     .and_then(|p| p.extension())
                     .is_some_and(|e| matches!(e.to_string_lossy().to_lowercase().as_str(), "md" | "markdown" | "mdx"))
         });
-        let reserve = if active_md { 44.0 } else { 0.0 };
+        let reserve = if active_md { 80.0 } else { 0.0 };
 
         let font = FontId::proportional(13.5);
         let icon_font = FontId::proportional(16.0);
@@ -1294,7 +1698,17 @@ impl App {
         let mut x = strip.left();
         for (i, (tab_ref, name, dirty)) in tabs.iter().enumerate() {
             let preview = matches!(tab_ref, Tab::Preview(_));
-            let label = if preview {
+            let media_icon = match tab_ref {
+                Tab::Media(id) => self
+                    .media
+                    .iter()
+                    .find(|m| m.id == *id)
+                    .map(|m| if m.kind == media::MediaKind::Audio { "audio_file" } else { "image" }),
+                _ => None,
+            };
+            let label = if let Some(icon) = media_icon {
+                format!("{}  {name}", material_symbol_text(icon))
+            } else if preview {
                 format!("{}  {name}", material_symbol_text("visibility"))
             } else {
                 name.clone()
@@ -1374,6 +1788,27 @@ impl App {
 
         if active_md {
             let rect = Rect::from_center_size(
+                egui::pos2(strip.right() - 58.0, strip.center().y),
+                vec2(32.0, 28.0),
+            );
+            let resp = ui.interact(rect, Id::unique(("kiria_live_btn", pid)), Sense::click());
+            if resp.hovered() {
+                ui.painter()
+                    .rect_filled(rect, 14.0, c(ColorRole::OnSurface).gamma_multiply(0.12));
+            }
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                material_symbol_text("vertical_split"),
+                FontId::proportional(19.0),
+                c(ColorRole::OnSurfaceVariant),
+            );
+            if resp.on_hover_text("Split live preview (Ctrl+Alt+M)").clicked() {
+                self.panes.focused = pid;
+                self.sync_active();
+                self.queued.push(Action::LivePreview);
+            }
+            let rect = Rect::from_center_size(
                 egui::pos2(strip.right() - 22.0, strip.center().y),
                 vec2(32.0, 28.0),
             );
@@ -1410,6 +1845,7 @@ impl App {
                     self.panes.remove_tab(t);
                     self.sync_active();
                 }
+                Tab::Media(id) => self.close_media(id),
             }
         } else if let Some(i) = select {
             if let Some(p) = self.panes.pane_mut(pid) {
@@ -1442,6 +1878,14 @@ impl App {
             && std::mem::take(&mut self.focus_editor)
             && !(self.find.open && self.find.focus_query);
         let lang = if self.settings.syntax_highlighting { self.docs[idx].lang } else { crate::highlight::Lang::None };
+        let paired = self.live_pair(did);
+        let set_scroll = if paired {
+            self.sync
+                .get(&did)
+                .and_then(|st| st.pending.filter(|(from_editor, _)| !from_editor).map(|(_, f)| f * st.e_max))
+        } else {
+            None
+        };
         let params = editor::Params {
             font_size: self.settings.font_size,
             highlight: self.settings.syntax_highlighting,
@@ -1453,15 +1897,42 @@ impl App {
                 auto_indent: self.settings.auto_indent,
                 auto_pair: self.settings.auto_pair,
                 lang,
+                html_auto_close: self.settings.html_auto_close,
+                html_close_on_slash: self.settings.html_close_on_slash,
+                html_self_close_void: self.settings.html_self_close_void,
+                html_indent_between: self.settings.html_indent_between_tags,
             },
             matches: if focused && self.find.open { &self.find.chars } else { &[] },
             current_match: if focused { self.find.current } else { None },
+            set_scroll,
+            show_line_numbers: self.settings.show_line_numbers,
+            highlight_line: self.settings.highlight_current_line,
+            show_markers: self.settings.show_change_markers,
+            show_diagnostics: self.settings.show_diagnostics,
         };
         let doc = &mut self.docs[idx];
         let out = editor::show(ui, doc, &params, cmd, focus);
         if out.changed {
             doc.touch();
         }
+        if paired {
+            let pane_hot = focused || ui.rect_contains_pointer(ui.min_rect());
+            let st = self.sync.entry(did).or_default();
+            let (off, max) = out.scroll;
+            st.e_max = max;
+            let frac = if max > 1.0 { (off / max).clamp(0.0, 1.0) } else { 0.0 };
+            if set_scroll.is_some() {
+                st.pending = None;
+                st.e_frac = frac;
+            } else if (frac - st.e_frac).abs() > 0.004 {
+                st.e_frac = frac;
+                if pane_hot {
+                    st.pending = Some((true, frac));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        self.problem = if focused { out.problem.clone() } else { self.problem.take() };
         if focused {
             self.cursor_info = (out.line, out.col, out.selected, out.lines);
             self.cursor_count = out.cursors;
@@ -1473,16 +1944,41 @@ impl App {
         let bg = theme::color(ui.ctx(), ColorRole::SurfaceContainerLowest);
         ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, bg);
         let base = doc.path.as_deref().and_then(Path::parent);
-        egui::ScrollArea::vertical()
-            .id_salt(("kiria_md_preview", did))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(Margin::symmetric(28, 20))
-                    .show(ui, |ui| {
-                        md::show(ui, &doc.text, base, self.settings.dark);
-                    });
+        let paired = self.live_pair(did);
+        let set = if paired {
+            self.sync
+                .get(&did)
+                .and_then(|st| st.pending.filter(|(from_editor, _)| *from_editor).map(|(_, f)| f * st.p_max))
+        } else {
+            None
+        };
+        let mut area = egui::ScrollArea::vertical().id_salt(("kiria_md_preview", did)).auto_shrink([false, false]);
+        if let Some(y) = set {
+            area = area.vertical_scroll_offset(y.max(0.0));
+        }
+        let (dark, width) = (self.settings.dark, self.settings.md_preview_width);
+        let out = area.show(ui, |ui| {
+            egui::Frame::new().inner_margin(Margin::symmetric(28, 20)).show(ui, |ui| {
+                md::show(ui, &doc.text, base, dark, width);
             });
+        });
+        if paired {
+            let hot = ui.rect_contains_pointer(ui.min_rect());
+            let st = self.sync.entry(did).or_default();
+            let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+            st.p_max = max;
+            let frac = if max > 1.0 { (out.state.clamped_offset().y / max).clamp(0.0, 1.0) } else { 0.0 };
+            if set.is_some() {
+                st.pending = None;
+                st.p_frac = frac;
+            } else if (frac - st.p_frac).abs() > 0.004 {
+                st.p_frac = frac;
+                if hot {
+                    st.pending = Some((false, frac));
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
     }
 
     fn render_pane(&mut self, ui: &mut egui::Ui, rect: Rect, pid: PaneId) {
@@ -1510,6 +2006,15 @@ impl App {
             match tab {
                 Some(Tab::Doc(id)) => self.pane_editor(ui, id, focused),
                 Some(Tab::Preview(id)) => self.pane_preview(ui, id),
+                Some(Tab::Media(id)) => {
+                    let mut vol = self.settings.media_volume;
+                    if let Some(m) = self.media.iter_mut().find(|m| m.id == id) {
+                        media::show(ui, m, &mut vol);
+                    }
+                    if (vol - self.settings.media_volume).abs() > f32::EPSILON {
+                        self.settings.media_volume = vol;
+                    }
+                }
                 None => {}
             }
         });
@@ -1901,6 +2406,15 @@ impl App {
                     format!("Autosave {}", if self.settings.autosave { "on" } else { "off" }),
                     muted,
                 ));
+                if let Some(msg) = &self.problem {
+                    ui.label(txt(format!("{} {}", material_symbol_text("error"), msg), Color32::from_rgb(0xE5, 0x39, 0x35)));
+                }
+                if self.git.root().is_some() {
+                    ui.label(txt(
+                        format!("{} {}", material_symbol_text("fork_right"), self.git.snap.branch),
+                        muted,
+                    ));
+                }
                 ui.label(txt(
                     format!("Wrap {}", if self.settings.word_wrap { "on" } else { "off" }),
                     muted,
@@ -2025,6 +2539,9 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings, tab: &mut SettingsTab) {
             for (t, icon, label) in [
                 (SettingsTab::Appearance, "palette", "Appearance"),
                 (SettingsTab::Editor, "code", "Editor"),
+                (SettingsTab::Languages, "html", "Languages"),
+                (SettingsTab::SourceControl, "fork_right", "Source Control"),
+                (SettingsTab::Media, "audio_file", "Media"),
                 (SettingsTab::Files, "save", "Files & Recovery"),
                 (SettingsTab::About, "info", "About"),
             ] {
@@ -2101,13 +2618,73 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings, tab: &mut SettingsTab) {
                             egui_material3::switch(&mut s.syntax_highlighting)
                                 .text("Syntax highlighting"),
                         );
-                        hint(ui, "HTML, Python, CSS, JavaScript and JSON. Colours follow your accent colour.");
+                        hint(ui, "HTML, Python, CSS, JavaScript, JSON and Markdown. Colours follow your accent colour.");
+                        ui.add_space(14.0);
+                        section(ui, "Display");
+                        ui.add(egui_material3::switch(&mut s.show_line_numbers).text("Line numbers"));
+                        ui.add(egui_material3::switch(&mut s.highlight_current_line).text("Highlight the current line"));
+                        ui.add(egui_material3::switch(&mut s.show_change_markers).text("Change markers in the gutter"));
+                        hint(ui, "Green, orange and red bars next to added, changed and removed lines (compared with Git's last commit).");
+                        ui.add_space(14.0);
+                        section(ui, "On save");
+                        ui.add(egui_material3::switch(&mut s.trim_trailing_whitespace).text("Trim trailing whitespace"));
+                        ui.add(egui_material3::switch(&mut s.ensure_final_newline).text("Ensure the file ends with a newline"));
+                        hint(ui, "Applied when you save with Ctrl+S, not by autosave (so text never jumps while you type).");
                         ui.add_space(14.0);
                         section(ui, "Startup");
                         ui.add(
                             egui_material3::switch(&mut s.restore_session)
                                 .text("Restore folder, open files and window"),
                         );
+                    }
+                    SettingsTab::Languages => {
+                        section(ui, "Syntax errors");
+                        ui.add(egui_material3::switch(&mut s.show_diagnostics).text("Wavy red lines under invalid syntax"));
+                        hint(ui, "HTML, CSS, JavaScript, Python and JSON. Hover a line to read the problem; the caret's problem also shows in the status bar.");
+                        ui.add_space(18.0);
+                        section(ui, "HTML tags");
+                        ui.add(egui_material3::switch(&mut s.html_auto_close).text("Auto-close tags when you type >"));
+                        ui.add_enabled_ui(s.html_auto_close, |ui| {
+                            ui.add(egui_material3::switch(&mut s.html_self_close_void).text("Write void elements as <br />"));
+                        });
+                        ui.add(egui_material3::switch(&mut s.html_close_on_slash).text("Complete the closing tag after typing </"));
+                        ui.add(egui_material3::switch(&mut s.html_indent_between_tags).text("Enter between <div></div> opens an indented block"));
+                        ui.add_space(18.0);
+                        section(ui, "Markdown");
+                        ui.add(egui_material3::switch(&mut s.md_sync_scroll).text("Scroll the editor and live preview together"));
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Slider::new(&mut s.md_preview_width, 480.0..=1600.0)
+                                .step_by(20.0)
+                                .trailing_fill(true)
+                                .suffix(" px preview width"),
+                        );
+                    }
+                    SettingsTab::SourceControl => {
+                        section(ui, "Safety");
+                        ui.add(egui_material3::switch(&mut s.git_confirm_discard).text("Ask before discarding changes"));
+                        ui.add_space(18.0);
+                        section(ui, "Refresh");
+                        ui.add(
+                            egui::Slider::new(&mut s.git_refresh_secs, 1.0..=60.0)
+                                .step_by(1.0)
+                                .trailing_fill(true)
+                                .suffix(" s between status checks"),
+                        );
+                        hint(ui, "Kiria also refreshes right after saving. Checks run in the background and are three times slower while the Git tab is hidden.");
+                        ui.add_space(18.0);
+                        section(ui, "History");
+                        let mut n = s.git_history_limit as f32;
+                        ui.add(egui::Slider::new(&mut n, 10.0..=500.0).step_by(10.0).trailing_fill(true).suffix(" commits shown"));
+                        s.git_history_limit = n as u32;
+                        hint(ui, "Needs the git command line tool on your PATH.");
+                    }
+                    SettingsTab::Media => {
+                        section(ui, "Audio");
+                        ui.add(egui::Slider::new(&mut s.media_volume, 0.0..=1.0).trailing_fill(true).custom_formatter(|v, _| format!("{:.0}% volume", v * 100.0)));
+                        ui.add_space(6.0);
+                        ui.add(egui_material3::switch(&mut s.media_autoplay).text("Start playing when an audio file opens"));
+                        hint(ui, "Images (PNG, JPEG, GIF, WebP, BMP, ICO, SVG) and audio (MP3, WAV, OGG, FLAC, AAC) open in their own tab. Ctrl + scroll zooms an image.");
                     }
                     SettingsTab::Files => {
                         section(ui, "Autosave");
@@ -2248,6 +2825,16 @@ fn appearance_page(ui: &mut egui::Ui, s: &mut Settings) {
         ui.selectable_value(&mut s.dark, true, "  Dark  ");
         ui.selectable_value(&mut s.dark, false, "  Light  ");
     });
+    ui.add_space(18.0);
+
+    section(ui, "Interface");
+    ui.add(
+        egui::Slider::new(&mut s.ui_scale, 0.8..=1.6)
+            .step_by(0.05)
+            .trailing_fill(true)
+            .custom_formatter(|v, _| format!("{:.0}% interface size", v * 100.0)),
+    );
+    ui.add(egui_material3::switch(&mut s.show_status_bar).text("Show the status bar"));
     ui.add_space(18.0);
 
     section(ui, "Accent colour");
@@ -2478,6 +3065,43 @@ impl App {
                     Some(Dialog::ConfirmDelete(path))
                 }
             }
+            Dialog::ConfirmDiscard(target) => {
+                let (title, text) = match &target {
+                    Some(c) => (
+                        "Discard changes?",
+                        format!(
+                            "{} “{}”. This cannot be undone.",
+                            if c.kind == git::ChangeKind::Untracked || c.kind == git::ChangeKind::Added {
+                                "The new file will be deleted:"
+                            } else {
+                                "Your changes will be lost in"
+                            },
+                            c.path
+                        ),
+                    ),
+                    None => (
+                        "Discard all changes?",
+                        format!(
+                            "All {} changed files go back to the last commit, and new files are deleted. This cannot be undone.",
+                            self.git.snap.changes.len()
+                        ),
+                    ),
+                };
+                let r = MaterialDialog::new(Id::unique("dlg_discard"), title, &mut open)
+                    .icon("undo")
+                    .supporting_text(text)
+                    .text_action("Cancel", || {})
+                    .destructive_action("Discard", || {})
+                    .show(ctx);
+                if let Some(reason) = r.close_reason {
+                    if reason == DialogCloseReason::Action(1) {
+                        self.perform_discard(ctx, target);
+                    }
+                    None
+                } else {
+                    Some(Dialog::ConfirmDiscard(target))
+                }
+            }
             Dialog::Prompt(mut p) => {
                 let title = match p.kind {
                     PromptKind::NewFile => "New file",
@@ -2662,7 +3286,10 @@ impl eframe::App for App {
             self.handle(&ctx, a);
         }
 
+        self.git_tick(&ctx);
+
         // Status bar.
+        if self.settings.show_status_bar {
         egui::Panel::bottom("kiria_status")
             .exact_size(26.0)
             .frame(
@@ -2671,6 +3298,7 @@ impl eframe::App for App {
                     .stroke(egui::Stroke::new(1.0, theme::color(&ctx, ColorRole::OutlineVariant))),
             )
             .show(ui, |ui| self.status_bar(ui));
+        }
 
         // Explorer on the left.
         egui::Panel::left("kiria_explorer")

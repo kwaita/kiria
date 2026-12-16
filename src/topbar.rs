@@ -35,8 +35,10 @@ pub const SC_PALETTE: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::P
 pub const SC_SETTINGS: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::Comma);
 pub const SC_WRAP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key::Z);
 pub const SC_PREVIEW: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::M);
-pub const SC_CURSOR_UP: KeyboardShortcut = KeyboardShortcut::new(Modifiers { alt: true, command: true, ..Modifiers::NONE }, Key::ArrowUp);
-pub const SC_CURSOR_DOWN: KeyboardShortcut = KeyboardShortcut::new(Modifiers { alt: true, command: true, ..Modifiers::NONE }, Key::ArrowDown);
+pub const SC_LIVE_PREVIEW: KeyboardShortcut =
+    KeyboardShortcut::new(Modifiers { alt: true, command: true, ..Modifiers::NONE }, Key::M);
+pub const SC_CURSOR_UP: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::ArrowUp);
+pub const SC_CURSOR_DOWN: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::ArrowDown);
 pub const SC_FIND_NEXT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F3);
 pub const SC_FIND_PREV: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F3);
 
@@ -61,6 +63,7 @@ pub enum Action {
     ToggleSyntax,
     ToggleWordWrap,
     PreviewMarkdown,
+    LivePreview,
     ToggleAutosave,
     FontBigger,
     FontSmaller,
@@ -171,6 +174,7 @@ fn entries(menu: Menu, word_wrap: bool) -> Vec<Entry> {
                 Action::ToggleWordWrap,
             ),
             item("Markdown Preview", "visibility", Some(SC_PREVIEW), Action::PreviewMarkdown),
+            item("Split Live Preview", "vertical_split", Some(SC_LIVE_PREVIEW), Action::LivePreview),
             Entry::Separator,
             item("Find…", "search", Some(SC_FIND), Action::Find),
             item("Replace…", "find_replace", Some(SC_REPLACE), Action::Replace),

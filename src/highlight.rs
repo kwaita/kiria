@@ -22,6 +22,7 @@ pub enum Lang {
     Css,
     Js,
     Json,
+    Markdown,
 }
 
 impl Lang {
@@ -36,6 +37,20 @@ impl Lang {
             "css" => Lang::Css,
             "js" | "mjs" | "cjs" | "jsx" => Lang::Js,
             "json" | "jsonc" | "webmanifest" => Lang::Json,
+            "md" | "markdown" | "mdown" | "mkd" | "mdx" => Lang::Markdown,
+            _ => Lang::None,
+        }
+    }
+
+    /// The language named by a fenced code block's info string.
+    pub fn from_tag(tag: &str) -> Lang {
+        match tag.trim().trim_start_matches('{').trim_start_matches('.').to_lowercase().as_str() {
+            "html" | "xml" | "htm" | "svg" => Lang::Html,
+            "py" | "python" => Lang::Python,
+            "css" => Lang::Css,
+            "js" | "javascript" | "jsx" | "mjs" | "ts" | "typescript" | "tsx" => Lang::Js,
+            "json" | "jsonc" => Lang::Json,
+            "md" | "markdown" => Lang::Markdown,
             _ => Lang::None,
         }
     }
@@ -48,6 +63,7 @@ impl Lang {
             Lang::Css => "CSS",
             Lang::Js => "JavaScript",
             Lang::Json => "JSON",
+            Lang::Markdown => "Markdown",
         }
     }
 }
@@ -64,6 +80,14 @@ pub enum Kind {
     Attr,
     Punct,
     Constant,
+    /// Markdown: heading lines.
+    Heading,
+    /// Markdown: **bold**.
+    Strong,
+    /// Markdown: *italic* (drawn slanted).
+    Emph,
+    /// Markdown: link text and bare URLs.
+    Link,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,15 +99,21 @@ pub struct Span {
 
 pub fn tokenize(lang: Lang, text: &str) -> Vec<Span> {
     let mut out = Vec::new();
+    lex_into(lang, text, 0, &mut out);
+    out
+}
+
+/// Lexes `text` (which starts at byte `base` of the whole document).
+fn lex_into(lang: Lang, text: &str, base: usize, out: &mut Vec<Span>) {
     match lang {
         Lang::None => {}
-        Lang::Html => lex_html(text, 0, &mut out),
-        Lang::Python => lex_python(text, 0, &mut out),
-        Lang::Css => lex_css(text, 0, &mut out),
-        Lang::Js => lex_js(text, 0, &mut out),
-        Lang::Json => lex_json(text, 0, &mut out),
+        Lang::Html => lex_html(text, base, out),
+        Lang::Python => lex_python(text, base, out),
+        Lang::Css => lex_css(text, base, out),
+        Lang::Js => lex_js(text, base, out),
+        Lang::Json => lex_json(text, base, out),
+        Lang::Markdown => lex_markdown(text, base, out),
     }
-    out
 }
 
 // ------------------------------------------------------------------- helpers
@@ -692,6 +722,452 @@ fn lex_html(s: &str, base: usize, out: &mut Vec<Span>) {
     }
 }
 
+// ------------------------------------------------------------------ Markdown
+
+fn md_gap(out: &mut Vec<Span>, base: usize, from: usize, to: usize, ctx: Kind) {
+    if ctx != Kind::Plain {
+        push(out, base, from, to, ctx);
+    }
+}
+
+fn is_md_rule(t: &str) -> bool {
+    let t = t.trim();
+    let Some(first) = t.bytes().next() else { return false };
+    matches!(first, b'-' | b'*' | b'_')
+        && t.bytes().filter(|c| *c == first).count() >= 3
+        && t.bytes().all(|c| c == first || c == b' ')
+}
+
+fn is_table_separator(t: &str) -> bool {
+    t.contains('|') && t.contains('-') && t.bytes().all(|c| matches!(c, b'|' | b'-' | b':' | b' '))
+}
+
+/// Matching closer of the bracket at `open` (`[`..`]` or `(`..`)`), within `end`.
+fn md_match(b: &[u8], open: usize, end: usize) -> Option<usize> {
+    let (o, c) = (b[open], if b[open] == b'[' { b']' } else { b')' });
+    let mut depth = 0;
+    let mut j = open;
+    while j < end {
+        match b[j] {
+            b'\\' => j += 1,
+            x if x == o => depth += 1,
+            x if x == c => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Inline Markdown between `start` and `end`. Returns the position it stopped
+/// at, which is past `end` when an HTML comment runs on over several lines.
+#[allow(clippy::too_many_arguments)]
+fn md_inline(
+    s: &str,
+    b: &[u8],
+    start: usize,
+    end: usize,
+    base: usize,
+    out: &mut Vec<Span>,
+    ctx: Kind,
+    table: bool,
+) -> usize {
+    let mut j = start;
+    let mut plain = start;
+    while j < end {
+        let c = b[j];
+        match c {
+            b'\\' => j += 2,
+            b'`' => {
+                let n = b[j..end].iter().take_while(|x| **x == b'`').count();
+                let mut p = j + n;
+                let mut close = None;
+                while p < end {
+                    if b[p] == b'`' {
+                        let m = b[p..end].iter().take_while(|x| **x == b'`').count();
+                        if m == n {
+                            close = Some(p + m);
+                            break;
+                        }
+                        p += m;
+                    } else {
+                        p += 1;
+                    }
+                }
+                match close {
+                    Some(e) => {
+                        md_gap(out, base, plain, j, ctx);
+                        push(out, base, j, e, Kind::String);
+                        j = e;
+                        plain = e;
+                    }
+                    None => j += n,
+                }
+            }
+            b'<' => {
+                if b[j..].starts_with(b"<!--") {
+                    let e = find_bytes(b, b"-->", j + 4).map(|x| x + 3).unwrap_or(b.len());
+                    md_gap(out, base, plain, j, ctx);
+                    push(out, base, j, e, Kind::Comment);
+                    if e > end {
+                        return e;
+                    }
+                    j = e;
+                    plain = e;
+                } else if j + 1 < end && (b[j + 1].is_ascii_alphabetic() || b[j + 1] == b'/') {
+                    match b[j..end].iter().position(|x| *x == b'>') {
+                        Some(k) => {
+                            let e = j + k + 1;
+                            let inner = &s[j + 1..e - 1];
+                            md_gap(out, base, plain, j, ctx);
+                            if !inner.contains(' ') && (inner.contains("://") || inner.contains('@')) {
+                                push(out, base, j, e, Kind::Link);
+                            } else {
+                                lex_html(&s[j..e], base + j, out);
+                            }
+                            j = e;
+                            plain = e;
+                        }
+                        None => j += 1,
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            b'!' | b'[' => {
+                let image = c == b'!' && j + 1 < end && b[j + 1] == b'[';
+                let open = if image { j + 1 } else { j };
+                if b[open] != b'[' {
+                    j += 1;
+                    continue;
+                }
+                let Some(close) = md_match(b, open, end) else {
+                    j += 1;
+                    continue;
+                };
+                let after = close + 1;
+                let (tail_end, tail_kind) = if after < end && b[after] == b'(' {
+                    (md_match(b, after, end), Kind::Attr)
+                } else if after < end && b[after] == b'[' {
+                    (md_match(b, after, end), Kind::Type)
+                } else {
+                    (None, Kind::Plain)
+                };
+                let Some(te) = tail_end else {
+                    j += 1;
+                    continue;
+                };
+                md_gap(out, base, plain, j, ctx);
+                if image {
+                    push(out, base, j, j + 1, Kind::Punct);
+                }
+                push(out, base, open, open + 1, Kind::Punct);
+                md_inline(s, b, open + 1, close, base, out, Kind::Link, false);
+                push(out, base, close, close + 1, Kind::Punct);
+                push(out, base, after, after + 1, Kind::Punct);
+                // Destination, then an optional "title".
+                let inner = &s[after + 1..te];
+                let lead = inner.len() - inner.trim_start().len();
+                let dest_len = inner[lead..].find(char::is_whitespace).unwrap_or(inner.len() - lead);
+                push(out, base, after + 1 + lead, after + 1 + lead + dest_len, tail_kind);
+                let rest = after + 1 + lead + dest_len;
+                if rest < te {
+                    push(out, base, rest, te, Kind::String);
+                }
+                push(out, base, te, te + 1, Kind::Punct);
+                j = te + 1;
+                plain = j;
+            }
+            b'*' | b'_' => {
+                let n = b[j..end].iter().take_while(|x| **x == c).count();
+                let k = j + n;
+                let prev = s[..j].chars().next_back();
+                let opens = n <= 3
+                    && k < end
+                    && !b[k].is_ascii_whitespace()
+                    && !(c == b'_' && prev.is_some_and(char::is_alphanumeric));
+                if !opens {
+                    j = k;
+                    continue;
+                }
+                let mut p = k;
+                let mut close = None;
+                while p < end {
+                    match b[p] {
+                        b'\\' => p += 2,
+                        b'`' => {
+                            // Skip over inline code.
+                            let m = b[p..end].iter().take_while(|x| **x == b'`').count();
+                            p = find_bytes(&b[..end], &b[p..p + m], p + m).map(|x| x + m).unwrap_or(p + m);
+                        }
+                        x if x == c => {
+                            let m = b[p..end].iter().take_while(|y| **y == c).count();
+                            let before_ok = !b[p - 1].is_ascii_whitespace();
+                            let after_ch = s[p + m..].chars().next();
+                            let after_ok = c != b'_' || !after_ch.is_some_and(char::is_alphanumeric);
+                            if m >= n && before_ok && after_ok {
+                                close = Some(p);
+                                break;
+                            }
+                            p += m;
+                        }
+                        _ => p += 1,
+                    }
+                }
+                match close {
+                    Some(p) => {
+                        md_gap(out, base, plain, j, ctx);
+                        push(out, base, j, k, Kind::Punct);
+                        let inner = if n >= 2 { Kind::Strong } else { Kind::Emph };
+                        md_inline(s, b, k, p, base, out, inner, false);
+                        push(out, base, p, p + n, Kind::Punct);
+                        j = p + n;
+                        plain = j;
+                    }
+                    None => j = k,
+                }
+            }
+            b'~' if j + 1 < end && b[j + 1] == b'~' => {
+                match find_bytes(&b[..end], b"~~", j + 2) {
+                    Some(p) if p > j + 2 => {
+                        md_gap(out, base, plain, j, ctx);
+                        push(out, base, j, j + 2, Kind::Punct);
+                        md_inline(s, b, j + 2, p, base, out, Kind::Comment, false);
+                        push(out, base, p, p + 2, Kind::Punct);
+                        j = p + 2;
+                        plain = j;
+                    }
+                    _ => j += 2,
+                }
+            }
+            b'h' if (b[j..end].starts_with(b"http://") || b[j..end].starts_with(b"https://"))
+                && !s[..j].chars().next_back().is_some_and(char::is_alphanumeric) =>
+            {
+                let mut e = j;
+                while e < end && !b[e].is_ascii_whitespace() && !matches!(b[e], b')' | b'>' | b'<' | b'"') {
+                    e += 1;
+                }
+                md_gap(out, base, plain, j, ctx);
+                push(out, base, j, e, Kind::Link);
+                j = e;
+                plain = e;
+            }
+            b'&' => {
+                let mut e = j + 1;
+                while e < end && (b[e].is_ascii_alphanumeric() || b[e] == b'#') {
+                    e += 1;
+                }
+                if e < end && b[e] == b';' && e > j + 1 {
+                    md_gap(out, base, plain, j, ctx);
+                    push(out, base, j, e + 1, Kind::Constant);
+                    j = e + 1;
+                    plain = j;
+                } else {
+                    j += 1;
+                }
+            }
+            b'|' if table => {
+                md_gap(out, base, plain, j, ctx);
+                push(out, base, j, j + 1, Kind::Punct);
+                j += 1;
+                plain = j;
+            }
+            _ => j += 1,
+        }
+    }
+    let stop = j.min(end);
+    md_gap(out, base, plain, stop, ctx);
+    j
+}
+
+fn lex_markdown(s: &str, base: usize, out: &mut Vec<Span>) {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+
+    // YAML front matter.
+    if s.starts_with("---\n") {
+        let mut p = 4;
+        let mut close = None;
+        while p < b.len() {
+            let e = line_end(b, p);
+            if matches!(&s[p..e], "---" | "...") {
+                close = Some((p, e));
+                break;
+            }
+            p = e + 1;
+        }
+        if let Some((cs, ce)) = close {
+            push(out, base, 0, 3, Kind::Punct);
+            let mut p = 4;
+            while p < cs {
+                let e = line_end(b, p);
+                let line = &s[p..e];
+                if let Some(colon) = line.find(':') {
+                    let key = &line[..colon];
+                    if !key.is_empty() && key.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b' ')) {
+                        push(out, base, p, p + colon, Kind::Attr);
+                        push(out, base, p + colon, p + colon + 1, Kind::Punct);
+                    }
+                }
+                p = e + 1;
+            }
+            push(out, base, cs, ce, Kind::Punct);
+            i = (ce + 1).min(b.len());
+        }
+    }
+
+    while i < b.len() {
+        let le = line_end(b, i);
+        let line = &s[i..le];
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let t = &line[indent..];
+        let ts = i + indent; // start of `t` in `s`
+
+        // Fenced code block: the body is lexed in its own language.
+        if indent < 4 && (t.starts_with("```") || t.starts_with("~~~")) {
+            let m = t.as_bytes()[0];
+            let n = t.bytes().take_while(|x| *x == m).count();
+            if !(m == b'`' && t[n..].contains('`')) {
+                push(out, base, ts, ts + n, Kind::Punct);
+                let info = t[n..].trim();
+                if !info.is_empty() {
+                    let off = ts + n + (t[n..].len() - t[n..].trim_start().len());
+                    push(out, base, off, off + info.len(), Kind::Type);
+                }
+                let content_start = (le + 1).min(b.len());
+                let mut p = content_start;
+                let mut close = None;
+                while p < b.len() {
+                    let e = line_end(b, p);
+                    let l = &s[p..e];
+                    let ind = l.len() - l.trim_start_matches(' ').len();
+                    let tt = &l[ind..];
+                    if ind < 4
+                        && tt.as_bytes().first() == Some(&m)
+                        && tt.bytes().take_while(|x| *x == m).count() >= n
+                        && tt.bytes().all(|x| x == m || x == b' ')
+                    {
+                        close = Some((p + ind, e));
+                        break;
+                    }
+                    p = e + 1;
+                }
+                let content_end = close.map(|(cs, _)| cs.saturating_sub(close_indent(s, cs))).unwrap_or(b.len());
+                if content_start < content_end {
+                    let lang = Lang::from_tag(info.split_whitespace().next().unwrap_or(""));
+                    lex_into(lang, &s[content_start..content_end], base + content_start, out);
+                }
+                match close {
+                    Some((cs, ce)) => {
+                        push(out, base, cs, ce, Kind::Punct);
+                        i = (ce + 1).min(b.len() + 1);
+                    }
+                    None => i = b.len(),
+                }
+                continue;
+            }
+        }
+
+        if indent < 4 && (is_md_rule(t) || is_table_separator(t)) {
+            push(out, base, ts, le, Kind::Punct);
+            i = le + 1;
+            continue;
+        }
+
+        let mut text_start = i;
+        let mut ctx = Kind::Plain;
+        if indent < 4 && t.starts_with('#') {
+            let n = t.bytes().take_while(|x| *x == b'#').count();
+            if n <= 6 && (t.len() == n || t[n..].starts_with([' ', '\t'])) {
+                push(out, base, ts, ts + n, Kind::Heading);
+                text_start = ts + n;
+                ctx = Kind::Heading;
+            }
+        } else if indent < 4 && t.starts_with('>') {
+            let mut q = ts;
+            while q < le && (b[q] == b'>' || b[q] == b' ') {
+                if b[q] == b'>' {
+                    push(out, base, q, q + 1, Kind::Punct);
+                }
+                q += 1;
+            }
+            text_start = q;
+        } else if let Some(mlen) = md_list_marker(t) {
+            push(out, base, ts, ts + mlen, Kind::Punct);
+            text_start = ts + mlen;
+            let rest = &s[text_start..le];
+            let sp = rest.len() - rest.trim_start().len();
+            let rest = &rest[sp..];
+            if rest.starts_with("[ ]") || rest.starts_with("[x]") || rest.starts_with("[X]") {
+                push(out, base, text_start + sp, text_start + sp + 3, Kind::Constant);
+                text_start += sp + 3;
+            }
+        } else if indent < 4 && t.starts_with('[') {
+            // Reference definition: [label]: url "title"
+            if let Some(close) = t.find("]:") {
+                if !t[1..close].contains(['[', ']']) {
+                    push(out, base, ts, ts + 1, Kind::Punct);
+                    push(out, base, ts + 1, ts + close, Kind::Link);
+                    push(out, base, ts + close, ts + close + 2, Kind::Punct);
+                    let rest = &t[close + 2..];
+                    let lead = rest.len() - rest.trim_start().len();
+                    let url_len = rest[lead..].find(char::is_whitespace).unwrap_or(rest.len() - lead);
+                    let us = ts + close + 2 + lead;
+                    push(out, base, us, us + url_len, Kind::Attr);
+                    text_start = us + url_len;
+                }
+            }
+        }
+
+        let table = t.starts_with('|') || (t.ends_with('|') && t.len() > 1);
+        let mut cur = text_start;
+        let mut line_stop = le;
+        loop {
+            let stop = md_inline(s, b, cur, line_stop, base, out, ctx, table);
+            if stop > line_stop {
+                // A comment ran past the end of the line: finish the line it ends on.
+                cur = stop.min(b.len());
+                line_stop = line_end(b, cur);
+                if cur >= b.len() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        i = line_stop + 1;
+    }
+}
+
+/// Spaces in front of the closing fence that starts at `cs`.
+fn close_indent(s: &str, cs: usize) -> usize {
+    let ls = s[..cs].rfind('\n').map(|x| x + 1).unwrap_or(0);
+    cs - ls
+}
+
+/// Length of a list marker (`- `, `* `, `+ `, `1. `, `2) `), with its leading spaces.
+fn md_list_marker(t: &str) -> Option<usize> {
+    let b = t.as_bytes();
+    let mut i = 0;
+    if matches!(b.first(), Some(b'-' | b'*' | b'+')) {
+        i = 1;
+    } else {
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == 0 || i > 9 || !matches!(b.get(i), Some(b'.' | b')')) {
+            return None;
+        }
+        i += 1;
+    }
+    matches!(b.get(i), Some(b' ' | b'\t')).then_some(i)
+}
+
 // -------------------------------------------------------------------- colours
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -706,6 +1182,10 @@ pub struct Palette {
     pub attr: Color32,
     pub punct: Color32,
     pub constant: Color32,
+    pub heading: Color32,
+    pub strong: Color32,
+    pub emph: Color32,
+    pub link: Color32,
 }
 
 impl Palette {
@@ -730,6 +1210,10 @@ impl Palette {
             attr: rot(75.0),
             punct: muted,
             constant: rot(32.0),
+            heading: primary,
+            strong: rot(32.0),
+            emph: rot(270.0),
+            link: rot(205.0),
         }
     }
 
@@ -745,6 +1229,10 @@ impl Palette {
             Kind::Attr => self.attr,
             Kind::Punct => self.punct,
             Kind::Constant => self.constant,
+            Kind::Heading => self.heading,
+            Kind::Strong => self.strong,
+            Kind::Emph => self.emph,
+            Kind::Link => self.link,
         }
     }
 }
@@ -753,7 +1241,11 @@ impl Palette {
 pub fn build_job(text: &str, lang: Lang, pal: &Palette, font: &FontId, wrap: f32) -> Arc<LayoutJob> {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
-    let fmt = |k: Kind| TextFormat::simple(font.clone(), pal.color(k));
+    let fmt = |k: Kind| {
+        let mut f = TextFormat::simple(font.clone(), pal.color(k));
+        f.italics = k == Kind::Emph;
+        f
+    };
 
     if lang == Lang::None || text.is_empty() {
         job.append(text, 0.0, fmt(Kind::Plain));
@@ -776,4 +1268,44 @@ pub fn build_job(text: &str, lang: Lang, pal: &Palette, font: &FontId, wrap: f32
         job.append(&text[at..], 0.0, fmt(Kind::Plain));
     }
     Arc::new(job)
+}
+
+#[cfg(test)]
+mod md_tests {
+    use super::*;
+
+    fn kinds(text: &str) -> Vec<(String, Kind)> {
+        tokenize(Lang::Markdown, text).iter().map(|s| (text[s.start..s.end].to_string(), s.kind)).collect()
+    }
+
+    #[test]
+    fn headings_emphasis_code_links() {
+        let k = kinds("# Title **x**\nsome *it* and `code` [a](http://u \"t\")\n- [x] done\n> quote\n");
+        assert!(k.contains(&("#".into(), Kind::Heading)));
+        assert!(k.contains(&(" Title ".into(), Kind::Heading)));
+        assert!(k.contains(&("x".into(), Kind::Strong)));
+        assert!(k.contains(&("it".into(), Kind::Emph)));
+        assert!(k.contains(&("`code`".into(), Kind::String)));
+        assert!(k.contains(&("a".into(), Kind::Link)));
+        assert!(k.contains(&("http://u".into(), Kind::Attr)));
+        assert!(k.contains(&("[x]".into(), Kind::Constant)));
+    }
+
+    #[test]
+    fn fenced_code_uses_its_language_and_spans_are_ordered() {
+        let t = "text\n```json\n{\"a\": 1}\n```\nafter *e*\n<!-- c\nmore -->\nend\n";
+        let k = kinds(t);
+        assert!(k.contains(&("1".into(), Kind::Number)));
+        assert!(k.iter().any(|(s, kd)| s.starts_with("<!--") && *kd == Kind::Comment));
+        let sp = tokenize(Lang::Markdown, t);
+        assert!(sp.windows(2).all(|w| w[0].end <= w[1].start), "spans overlap");
+    }
+
+    #[test]
+    fn never_panics_on_odd_input() {
+        for t in ["", "*", "**a", "[", "[a](", "```", "`a", "_a_b_", "<", "<a", "~~", "![x](y", "---\nk: v", "|a|\n|-|\n"] {
+            let sp = tokenize(Lang::Markdown, t);
+            assert!(sp.iter().all(|s| s.end <= t.len() && t.is_char_boundary(s.start) && t.is_char_boundary(s.end)));
+        }
+    }
 }

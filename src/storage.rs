@@ -44,6 +44,39 @@ pub struct Settings {
     pub auto_indent: bool,
     pub auto_pair: bool,
     pub word_wrap: bool,
+
+    // ---- editor
+    pub show_line_numbers: bool,
+    pub highlight_current_line: bool,
+    /// Coloured bars in the gutter for added / changed / removed lines.
+    pub show_change_markers: bool,
+    /// Wavy red lines under invalid syntax.
+    pub show_diagnostics: bool,
+    pub trim_trailing_whitespace: bool,
+    pub ensure_final_newline: bool,
+
+    // ---- HTML tags
+    pub html_auto_close: bool,
+    pub html_close_on_slash: bool,
+    pub html_self_close_void: bool,
+    pub html_indent_between_tags: bool,
+
+    // ---- Markdown
+    pub md_sync_scroll: bool,
+    pub md_preview_width: f32,
+
+    // ---- Source control
+    pub git_confirm_discard: bool,
+    pub git_refresh_secs: f32,
+    pub git_history_limit: u32,
+
+    // ---- media
+    pub media_volume: f32,
+    pub media_autoplay: bool,
+
+    // ---- window
+    pub ui_scale: f32,
+    pub show_status_bar: bool,
 }
 
 impl Default for Settings {
@@ -61,6 +94,25 @@ impl Default for Settings {
             auto_indent: true,
             auto_pair: true,
             word_wrap: false,
+            show_line_numbers: true,
+            highlight_current_line: true,
+            show_change_markers: true,
+            show_diagnostics: true,
+            trim_trailing_whitespace: false,
+            ensure_final_newline: false,
+            html_auto_close: true,
+            html_close_on_slash: true,
+            html_self_close_void: false,
+            html_indent_between_tags: true,
+            md_sync_scroll: true,
+            md_preview_width: 900.0,
+            git_confirm_discard: true,
+            git_refresh_secs: 3.0,
+            git_history_limit: 60,
+            media_volume: 0.8,
+            media_autoplay: false,
+            ui_scale: 1.0,
+            show_status_bar: true,
         }
     }
 }
@@ -78,6 +130,11 @@ impl Settings {
                 s.font_size = s.font_size.clamp(8.0, 40.0);
                 s.autosave_delay_secs = s.autosave_delay_secs.clamp(1.0, 60.0);
                 s.tab_width = s.tab_width.clamp(1, 8);
+                s.md_preview_width = s.md_preview_width.clamp(480.0, 1600.0);
+                s.git_refresh_secs = s.git_refresh_secs.clamp(1.0, 60.0);
+                s.git_history_limit = s.git_history_limit.clamp(10, 500);
+                s.media_volume = s.media_volume.clamp(0.0, 1.0);
+                s.ui_scale = s.ui_scale.clamp(0.7, 2.0);
                 s
             })
             .unwrap_or_default()
@@ -106,9 +163,37 @@ pub struct WindowState {
     pub maximized: bool,
 }
 
+/// A tab of the split layout, identified by its file (so it survives a restart).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub enum SessionTab {
+    Doc(String),
+    Preview(String),
+    Media(String),
+}
+
+/// The split-pane tree as it was when Kiria closed.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub enum SessionNode {
+    Pane {
+        tabs: Vec<SessionTab>,
+        active: usize,
+    },
+    Split {
+        /// Children side by side (`false`: stacked).
+        row: bool,
+        frac: f32,
+        a: Box<SessionNode>,
+        b: Box<SessionNode>,
+    },
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Default, Debug)]
 #[serde(default)]
 pub struct Session {
+    /// Split layout; `None` in sessions saved by older versions.
+    pub layout: Option<SessionNode>,
+    /// Which pane (in left-to-right / top-to-bottom order) had focus.
+    pub focused_pane: usize,
     pub root: Option<String>,
     pub docs: Vec<SessionDoc>,
     pub active: usize,

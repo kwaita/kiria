@@ -402,14 +402,7 @@ fn parse(text: &str) -> Vec<Block> {
 // ----------------------------------------------------------------- rendering
 
 fn lang_of(tag: &str) -> Lang {
-    match tag.to_ascii_lowercase().as_str() {
-        "html" | "xml" | "htm" => Lang::Html,
-        "py" | "python" => Lang::Python,
-        "css" => Lang::Css,
-        "js" | "javascript" | "jsx" | "mjs" | "ts" | "typescript" => Lang::Js,
-        "json" | "jsonc" => Lang::Json,
-        _ => Lang::None,
-    }
+    Lang::from_tag(tag)
 }
 
 fn percent_decode(s: &str) -> String {
@@ -635,7 +628,7 @@ fn draw_inlines(ui: &mut Ui, env: &Env, inl: &[Inline], center: bool, heading: u
 }
 
 /// Draws `text` as rendered Markdown. `base` resolves relative image paths.
-pub fn show(ui: &mut Ui, text: &str, base: Option<&Path>, dark: bool) {
+pub fn show(ui: &mut Ui, text: &str, base: Option<&Path>, dark: bool, max_width: f32) {
     let ctx = ui.ctx().clone();
     let c = |r| theme::color(&ctx, r);
     let env = Env {
@@ -648,7 +641,7 @@ pub fn show(ui: &mut Ui, text: &str, base: Option<&Path>, dark: bool) {
     };
     let blocks = parse(text);
 
-    ui.set_max_width(ui.available_width().min(900.0));
+    ui.set_max_width(ui.available_width().min(max_width));
     for (bi, block) in blocks.iter().enumerate() {
         match block {
             Block::Para { inl, indent, quote, center, heading, bullet } => {

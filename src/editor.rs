@@ -49,6 +49,12 @@ pub struct Params<'a> {
     /// Find matches as char ranges, and which one is the current one.
     pub matches: &'a [(usize, usize)],
     pub current_match: Option<usize>,
+    /// Scroll to this vertical offset (used to follow a Markdown preview).
+    pub set_scroll: Option<f32>,
+    pub show_line_numbers: bool,
+    pub highlight_line: bool,
+    pub show_markers: bool,
+    pub show_diagnostics: bool,
 }
 
 pub struct EditorOutput {
@@ -61,6 +67,10 @@ pub struct EditorOutput {
     pub selected: usize,
     pub lines: usize,
     pub cursors: usize,
+    /// Vertical scroll offset and the largest possible offset.
+    pub scroll: (f32, f32),
+    /// Message of the syntax problem under the caret, if any.
+    pub problem: Option<String>,
 }
 
 enum ExtraUpdate {
@@ -265,7 +275,7 @@ pub fn show(
         ctx.memory_mut(|m| m.request_focus(id));
     }
     if ctx.memory(|m| m.has_focus(id)) {
-        let m = Modifiers { alt: true, command: true, ..Modifiers::NONE };
+        let m = Modifiers { shift: true, command: true, ..Modifiers::NONE };
         let (up, down) = ctx.input_mut(|i| (i.consume_key(m, Key::ArrowUp), i.consume_key(m, Key::ArrowDown)));
         if up {
             add_cursor(&ctx, id, doc, true);
@@ -279,7 +289,11 @@ pub fn show(
     // Gutter width follows the number of digits in the last line number.
     let line_count = doc.text.bytes().filter(|b| *b == b'\n').count() + 1;
     let digits = line_count.to_string().len().max(3);
-    let gutter_w = digits as f32 * char_w + GUTTER_PAD * 2.0;
+    let gutter_w = if params.show_line_numbers {
+        digits as f32 * char_w + GUTTER_PAD * 2.0
+    } else {
+        16.0
+    };
 
     // The widest line decides how wide the (non-wrapping) text area is.
     let max_cols = if params.word_wrap {
@@ -290,7 +304,12 @@ pub fn show(
 
     let lang = if params.highlight { doc.lang } else { highlight::Lang::None };
     let cache_id = Id::unique(("kiria_hl", doc.id));
-    let diff = doc.line_diff();
+    let diff = if params.show_markers { doc.line_diff() } else { None };
+    let diags = if params.show_diagnostics && lang != highlight::Lang::None {
+        doc.diagnostics(lang)
+    } else {
+        Arc::new(Vec::new())
+    };
     let extra: Vec<Cur> = doc.extra.clone();
 
     let mut changed = false;
@@ -299,11 +318,14 @@ pub fn show(
     let panel_rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(panel_rect, 0.0, c_editor_bg);
 
-    egui::ScrollArea::both()
+    let mut area = egui::ScrollArea::both()
         .id_salt(("kiria_scroll", doc.id))
         .auto_shrink([false, false])
-        .scroll([!params.word_wrap, true])
-        .show_viewport(ui, |ui, viewport| {
+        .scroll([!params.word_wrap, true]);
+    if let Some(y) = params.set_scroll {
+        area = area.vertical_scroll_offset(y.max(0.0));
+    }
+    let sa = area.show_viewport(ui, |ui, viewport| {
             let origin = ui.cursor().min;
             let text_w = if params.word_wrap {
                 (viewport.width() - gutter_w).max(120.0)
@@ -441,7 +463,7 @@ pub fn show(
             }
 
             // Current-line highlight.
-            if let Some(cr) = caret_rect {
+            if let Some(cr) = caret_rect.filter(|_| params.highlight_line) {
                 let rect = Rect::from_min_max(
                     egui::pos2(origin.x + gutter_w + viewport.min.x, cr.min.y),
                     egui::pos2(origin.x + viewport.max.x.max(text_w + gutter_w), cr.min.y + row_h),
@@ -488,6 +510,42 @@ pub fn show(
                 ui.painter().set(match_slot, Shape::Vec(shapes));
             }
 
+            // Wavy red lines under syntax problems.
+            if !diags.is_empty() {
+                let top_y = origin.y + viewport.min.y - row_h;
+                let bot_y = origin.y + viewport.max.y + row_h;
+                for d in diags.iter() {
+                    let a = galley.pos_from_cursor(CCursor::new(d.start)).translate(off);
+                    if a.min.y < top_y || a.min.y > bot_y {
+                        continue;
+                    }
+                    let b = galley.pos_from_cursor(CCursor::new(d.end)).translate(off);
+                    let same_row = (a.min.y - b.min.y).abs() < 1.0;
+                    let x1 = if same_row { b.min.x.max(a.min.x + char_w) } else { a.min.x + char_w * (d.end - d.start).min(40) as f32 };
+                    let y = a.max.y - 1.5;
+                    let mut pts = Vec::new();
+                    let mut x = a.min.x;
+                    let mut up = false;
+                    while x < x1 {
+                        pts.push(egui::pos2(x, if up { y - 1.5 } else { y + 0.5 }));
+                        x += 2.0;
+                        up = !up;
+                    }
+                    pts.push(egui::pos2(x1, if up { y - 1.5 } else { y + 0.5 }));
+                    ui.painter().add(Shape::line(pts, Stroke::new(1.2, REMOVED)));
+                }
+                if let Some(p) = pointer.filter(|p| text_rect.contains(*p)) {
+                    let idx = galley.cursor_from_pos(p.to_vec2() - off).index.0;
+                    if let Some(d) = diags.iter().find(|d| idx >= d.start && idx <= d.end && (d.end > d.start)) {
+                        // Only while the pointer really is on the underlined text.
+                        let a = galley.pos_from_cursor(CCursor::new(d.start)).translate(off);
+                        if (p.y - a.min.y).abs() < row_h * 1.2 {
+                            output.response.response.clone().on_hover_text(d.message.clone());
+                        }
+                    }
+                }
+            }
+
             // Sticky gutter: pinned to the left edge of the visible area.
             let g_left = origin.x + viewport.min.x;
             let g_top = origin.y + viewport.min.y;
@@ -512,7 +570,7 @@ pub fn show(
                 let h = placed.rect().height();
                 if y + h >= g_top && y <= g_bottom {
                     let active = caret_rect.is_some_and(|c| (c.min.y - y).abs() < 1.0);
-                    if first_row_of_line {
+                    if first_row_of_line && params.show_line_numbers {
                         painter.text(
                             egui::pos2(gutter.right() - GUTTER_PAD, y + h / 2.0),
                             Align2::RIGHT_CENTER,
@@ -588,6 +646,11 @@ pub fn show(
     }
 
     let (cur_char, other, _) = info;
+    let problem = diags
+        .iter()
+        .find(|d| cur_char >= d.start && cur_char <= d.end.max(d.start))
+        .map(|d| d.message.clone());
+    let scroll = (sa.state.clamped_offset().y, (sa.content_size.y - sa.inner_rect.height()).max(0.0));
     doc.cursor_char = cur_char;
     let (line, col) = doc.line_col(cur_char);
     EditorOutput {
@@ -597,6 +660,8 @@ pub fn show(
         selected: cur_char.abs_diff(other),
         lines: line_count,
         cursors: 1 + doc.extra.len(),
+        scroll,
+        problem,
     }
 }
 

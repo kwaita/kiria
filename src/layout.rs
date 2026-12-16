@@ -1,5 +1,7 @@
 //! Split-pane layout: a binary tree of panes, each with its own tabs.
 
+use crate::storage::{SessionNode, SessionTab};
+
 pub type PaneId = u64;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -7,12 +9,14 @@ pub enum Tab {
     Doc(u64),
     /// Rendered Markdown preview of a document.
     Preview(u64),
+    /// An image or audio file (the id comes from the same counter as documents).
+    Media(u64),
 }
 
 impl Tab {
     pub fn doc_id(&self) -> u64 {
         match self {
-            Tab::Doc(i) | Tab::Preview(i) => *i,
+            Tab::Doc(i) | Tab::Preview(i) | Tab::Media(i) => *i,
         }
     }
 }
@@ -185,6 +189,76 @@ impl Layout {
         self.prune();
     }
 
+    /// The layout as it is saved in the session. `path_of` names the file of a
+    /// tab (`None` for tabs that cannot be restored, e.g. unsaved documents).
+    /// Also returns which of the saved panes had focus.
+    pub fn to_session(&self, path_of: &dyn Fn(Tab) -> Option<String>) -> Option<(SessionNode, usize)> {
+        let mut order = Vec::new();
+        let node = self.node_to_session(&self.root, path_of, &mut order)?;
+        let focus = order.iter().position(|p| *p == self.focused).unwrap_or(0);
+        Some((node, focus))
+    }
+
+    fn node_to_session(
+        &self,
+        n: &Node,
+        path_of: &dyn Fn(Tab) -> Option<String>,
+        order: &mut Vec<PaneId>,
+    ) -> Option<SessionNode> {
+        match n {
+            Node::Leaf(id) => {
+                let p = self.pane(*id)?;
+                let mut tabs = Vec::new();
+                let mut active = 0;
+                for (i, t) in p.tabs.iter().enumerate() {
+                    let Some(path) = path_of(*t) else { continue };
+                    if i == p.active {
+                        active = tabs.len();
+                    }
+                    tabs.push(match t {
+                        Tab::Doc(_) => SessionTab::Doc(path),
+                        Tab::Preview(_) => SessionTab::Preview(path),
+                        Tab::Media(_) => SessionTab::Media(path),
+                    });
+                }
+                if tabs.is_empty() {
+                    return None;
+                }
+                order.push(*id);
+                Some(SessionNode::Pane { tabs, active })
+            }
+            Node::Split { dir, frac, a, b } => {
+                let x = self.node_to_session(a, path_of, order);
+                let y = self.node_to_session(b, path_of, order);
+                match (x, y) {
+                    (Some(a), Some(b)) => Some(SessionNode::Split {
+                        row: *dir == Dir::Row,
+                        frac: *frac,
+                        a: Box::new(a),
+                        b: Box::new(b),
+                    }),
+                    (Some(n), None) | (None, Some(n)) => Some(n),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
+
+    /// Rebuilds a layout from a saved one. `resolve` turns a saved tab back into
+    /// a live one (or `None` when its file is gone). Returns `None` if nothing
+    /// could be restored.
+    pub fn from_session(
+        node: &SessionNode,
+        focused: usize,
+        resolve: &dyn Fn(&SessionTab) -> Option<Tab>,
+    ) -> Option<Layout> {
+        let mut panes = Vec::new();
+        let mut next = 1;
+        let root = build(node, &mut panes, &mut next, resolve)?;
+        let focus = panes.get(focused.min(panes.len().saturating_sub(1)))?.id;
+        Some(Layout { root, panes, focused: focus, next_id: next })
+    }
+
     /// Drops empty panes (always keeping one).
     fn prune(&mut self) {
         loop {
@@ -203,6 +277,51 @@ impl Layout {
         }
         if self.pane(self.focused).is_none() {
             self.focused = self.panes[0].id;
+        }
+    }
+}
+
+fn build(
+    n: &SessionNode,
+    panes: &mut Vec<Pane>,
+    next: &mut PaneId,
+    resolve: &dyn Fn(&SessionTab) -> Option<Tab>,
+) -> Option<Node> {
+    match n {
+        SessionNode::Pane { tabs, active } => {
+            let mut out = Vec::new();
+            let mut act = 0;
+            for (i, t) in tabs.iter().enumerate() {
+                if let Some(tab) = resolve(t) {
+                    if i == *active {
+                        act = out.len();
+                    }
+                    if !out.contains(&tab) {
+                        out.push(tab);
+                    }
+                }
+            }
+            if out.is_empty() {
+                return None;
+            }
+            let id = *next;
+            *next += 1;
+            panes.push(Pane { id, tabs: out, active: act });
+            Some(Node::Leaf(id))
+        }
+        SessionNode::Split { row, frac, a, b } => {
+            let x = build(a, panes, next, resolve);
+            let y = build(b, panes, next, resolve);
+            match (x, y) {
+                (Some(a), Some(b)) => Some(Node::Split {
+                    dir: if *row { Dir::Row } else { Dir::Col },
+                    frac: if frac.is_finite() { frac.clamp(0.1, 0.9) } else { 0.5 },
+                    a: Box::new(a),
+                    b: Box::new(b),
+                }),
+                (Some(n), None) | (None, Some(n)) => Some(n),
+                (None, None) => None,
+            }
         }
     }
 }
@@ -276,6 +395,38 @@ mod tests {
         l.show_in(1, Tab::Preview(5));
         l.remove_doc(5);
         assert!(l.panes.iter().all(|p| p.tabs.is_empty()));
+    }
+
+    #[test]
+    fn session_roundtrip_keeps_splits_and_focus() {
+        let mut l = Layout::new();
+        l.show_in(1, Tab::Doc(10));
+        l.show_in(1, Tab::Doc(11));
+        l.drop_tab(1, Zone::Right, Tab::Doc(11));
+        l.drop_tab(2, Zone::Bottom, Tab::Preview(11));
+        l.show_in(1, Tab::Doc(12));
+        assert_eq!(l.panes.len(), 3);
+        let path = |t: Tab| Some(format!("/f{}", t.doc_id()));
+        let (saved, focus) = l.to_session(&path).unwrap();
+        let json = serde_json::to_string(&saved).unwrap();
+        let saved: SessionNode = serde_json::from_str(&json).unwrap();
+        let resolve = |t: &SessionTab| match t {
+            SessionTab::Doc(p) => Some(Tab::Doc(p[2..].parse().unwrap())),
+            SessionTab::Preview(p) => Some(Tab::Preview(p[2..].parse().unwrap())),
+            SessionTab::Media(p) => Some(Tab::Media(p[2..].parse().unwrap())),
+        };
+        let back = Layout::from_session(&saved, focus, &resolve).unwrap();
+        assert_eq!(back.panes.len(), 3);
+        let shape = |l: &Layout| l.panes.iter().map(|p| p.tabs.clone()).collect::<Vec<_>>();
+        assert_eq!(shape(&back), shape(&l));
+        assert_eq!(back.focused_pane().unwrap().tabs, l.focused_pane().unwrap().tabs);
+        // Tabs that cannot be restored are skipped and empty panes disappear.
+        let only10 = |t: &SessionTab| match t {
+            SessionTab::Doc(p) if p == "/f10" => Some(Tab::Doc(10)),
+            _ => None,
+        };
+        let one = Layout::from_session(&saved, 0, &only10).unwrap();
+        assert_eq!(one.panes.len(), 1);
     }
 
     #[test]
