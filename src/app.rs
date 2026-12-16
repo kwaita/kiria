@@ -160,6 +160,11 @@ pub struct App {
     side_tab: SideTab,
     git: GitState,
     media: Vec<Media>,
+    /// Tabs to close once the panes have finished drawing. Closing one while the
+    /// layout tree is borrowed out for rendering would be overwritten.
+    pending_close: Vec<Tab>,
+    /// The file last revealed in the explorer.
+    last_reveal: Option<PathBuf>,
     sync: HashMap<u64, ScrollSync>,
     /// Syntax problem under the caret (shown in the status bar).
     problem: Option<String>,
@@ -208,6 +213,8 @@ impl App {
             side_tab: SideTab::Explorer,
             git: GitState::new(),
             media: Vec::new(),
+            pending_close: Vec::new(),
+            last_reveal: None,
             sync: HashMap::new(),
             problem: None,
             drag: None,
@@ -493,6 +500,16 @@ impl App {
         }
     }
 
+    /// The file behind the focused pane's active tab: a document, the document
+    /// being previewed, or an image / audio file.
+    fn active_path(&self) -> Option<PathBuf> {
+        match self.panes.active_tab() {
+            Some(Tab::Media(id)) => self.media.iter().find(|m| m.id == id).map(|m| m.path.clone()),
+            Some(t) => self.docs.iter().find(|d| d.id == t.doc_id()).and_then(|d| d.path.clone()),
+            None => self.docs.get(self.active).and_then(|d| d.path.clone()),
+        }
+    }
+
     fn sync_active_if_needed(&mut self) {
         if !self.docs.is_empty() {
             self.sync_active();
@@ -612,7 +629,7 @@ impl App {
         self.panes.drop_tab(cur, Zone::Right, Tab::Doc(id));
         self.sync_active();
         self.focus_editor = true;
-        let p = self.docs.get(self.active).and_then(|d| d.path.clone());
+        let p = self.active_path();
         self.explorer.reveal(p.as_deref());
     }
 
@@ -994,7 +1011,7 @@ impl App {
             }
         }
         self.explorer.refresh();
-        let active = self.docs.get(self.active).and_then(|d| d.path.clone());
+        let active = self.active_path();
         self.explorer.reveal(active.as_deref());
         Ok(())
     }
@@ -1124,7 +1141,7 @@ impl App {
             Action::OpenFolder => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.explorer.open_folder(&dir);
-                    let active = self.docs.get(self.active).and_then(|d| d.path.clone());
+                    let active = self.active_path();
                     self.explorer.reveal(active.as_deref());
                     self.search = SearchState::default();
                 }
@@ -1518,7 +1535,7 @@ impl App {
             });
         } else {
             const ROW_H: f32 = 28.0;
-            let current = self.docs.get(self.active).and_then(|d| d.path.clone());
+            let current = self.active_path();
             let mut tree_rect: Option<Rect> = None;
             let scroll = egui::ScrollArea::vertical()
                 .id_salt("explorer_scroll")
@@ -1540,7 +1557,7 @@ impl App {
                 }
             } else {
                 // Clicking the already-active file toggled it off; put it back.
-                let active = self.docs.get(self.active).and_then(|d| d.path.clone());
+                let active = self.active_path();
                 self.explorer.select_only(active.as_deref());
             }
 
@@ -1835,18 +1852,8 @@ impl App {
             self.drag = Some(DragTab { tab: t, from: pid });
         }
         if let Some(t) = close {
-            match t {
-                Tab::Doc(id) => {
-                    if let Some(i) = self.docs.iter().position(|d| d.id == id) {
-                        self.request_close(i);
-                    }
-                }
-                Tab::Preview(_) => {
-                    self.panes.remove_tab(t);
-                    self.sync_active();
-                }
-                Tab::Media(id) => self.close_media(id),
-            }
+            self.pending_close.push(t);
+            ui.ctx().request_repaint();
         } else if let Some(i) = select {
             if let Some(p) = self.panes.pane_mut(pid) {
                 p.active = i;
@@ -1854,6 +1861,23 @@ impl App {
             self.panes.focused = pid;
             self.sync_active();
             self.focus_editor = true;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Closes a tab. Called only between frames' pane rendering (see `pending_close`).
+    fn do_close(&mut self, t: Tab) {
+        match t {
+            Tab::Doc(id) => {
+                if let Some(i) = self.docs.iter().position(|d| d.id == id) {
+                    self.request_close(i);
+                }
+            }
+            Tab::Preview(_) => {
+                self.panes.remove_tab(t);
+                self.sync_active();
+            }
+            Tab::Media(id) => self.close_media(id),
         }
     }
 
@@ -1991,6 +2015,7 @@ impl App {
                     if rect.contains(p) && self.panes.focused != pid {
                         self.panes.focused = pid;
                         self.sync_active();
+                        ui.ctx().request_repaint();
                     }
                 }
             }
@@ -2154,7 +2179,7 @@ impl App {
     }
 
     fn central(&mut self, ui: &mut egui::Ui) -> Vec<Action> {
-        if self.docs.is_empty() {
+        if self.docs.is_empty() && self.media.is_empty() {
             return self.welcome(ui);
         }
         self.pane_rects.clear();
@@ -2163,6 +2188,10 @@ impl App {
         self.render_node(ui, rect, &mut root);
         self.panes.root = root;
         self.drag_overlay(ui);
+        // Now that the tree is back in place it is safe to change it.
+        for t in std::mem::take(&mut self.pending_close) {
+            self.do_close(t);
+        }
         Vec::new()
     }
 
@@ -2376,7 +2405,27 @@ impl App {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
             ui.add_space(10.0);
-            let Some(doc) = self.docs.get(self.active) else {
+            if let Some(Tab::Media(id)) = self.panes.active_tab() {
+                if let Some(m) = self.media.iter().find(|m| m.id == id) {
+                    let kind = if m.kind == media::MediaKind::Audio { "Audio" } else { "Image" };
+                    ui.label(txt(m.name(), strong));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        ui.label(txt(kind.into(), strong));
+                        if self.git.root().is_some() {
+                            ui.label(txt(format!("{} {}", material_symbol_text("fork_right"), self.git.snap.branch), muted));
+                        }
+                    });
+                    return;
+                }
+            }
+            // Read the focused pane's tab directly: `self.active` is only refreshed
+            // while the panes draw, which happens after this bar in the same frame.
+            let shown = match self.panes.active_tab() {
+                Some(t @ (Tab::Doc(_) | Tab::Preview(_))) => self.docs.iter().find(|d| d.id == t.doc_id()),
+                _ => self.docs.get(self.active),
+            };
+            let Some(doc) = shown else {
                 ui.label(txt("Ready".into(), muted));
                 return;
             };
@@ -3287,6 +3336,13 @@ impl eframe::App for App {
         }
 
         self.git_tick(&ctx);
+
+        // One highlighted row in the explorer: the file of the active tab.
+        let ap = self.active_path();
+        if ap != self.last_reveal {
+            self.explorer.reveal(ap.as_deref());
+            self.last_reveal = ap;
+        }
 
         // Status bar.
         if self.settings.show_status_bar {

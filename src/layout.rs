@@ -429,6 +429,68 @@ mod tests {
         assert_eq!(one.panes.len(), 1);
     }
 
+    fn check_invariants(l: &Layout, what: &str) {
+        let mut in_tree = Vec::new();
+        leaves(&l.root, &mut in_tree);
+        let mut ids: Vec<_> = l.panes.iter().map(|p| p.id).collect();
+        in_tree.sort();
+        ids.sort();
+        assert_eq!(in_tree, ids, "tree and pane list disagree after {what}");
+        assert!(l.pane(l.focused).is_some(), "focus on a missing pane after {what}");
+        if l.panes.len() > 1 {
+            assert!(l.panes.iter().all(|p| !p.tabs.is_empty()), "empty pane left behind after {what}: {:?}", l.panes);
+        }
+        for p in &l.panes {
+            assert!(p.tabs.is_empty() || p.active < p.tabs.len(), "bad active index after {what}");
+        }
+    }
+
+    #[test]
+    fn random_operations_keep_the_layout_consistent() {
+        // Tiny deterministic generator so the test needs no extra crate.
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let mut rnd = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for round in 0..300 {
+            let mut l = Layout::new();
+            let mut log = Vec::new();
+            for _ in 0..40 {
+                let id = rnd(6) + 1;
+                let tab = match rnd(3) {
+                    0 => Tab::Doc(id),
+                    1 => Tab::Preview(id),
+                    _ => Tab::Media(id + 10),
+                };
+                let pane = l.panes[rnd(l.panes.len() as u64) as usize].id;
+                let zone = [Zone::Center, Zone::Left, Zone::Right, Zone::Top, Zone::Bottom][rnd(5) as usize];
+                let what = match rnd(5) {
+                    0 | 1 => {
+                        l.show_in(pane, tab);
+                        format!("show_in({pane}, {tab:?})")
+                    }
+                    2 => {
+                        l.drop_tab(pane, zone, tab);
+                        format!("drop_tab({pane}, {zone:?}, {tab:?})")
+                    }
+                    3 => {
+                        l.remove_tab(tab);
+                        format!("remove_tab({tab:?})")
+                    }
+                    _ => {
+                        l.remove_doc(id);
+                        format!("remove_doc({id})")
+                    }
+                };
+                log.push(what.clone());
+                check_invariants(&l, &format!("round {round}: {}", log.join(" -> ")));
+            }
+        }
+    }
+
     #[test]
     fn single_tab_edge_drop_is_noop() {
         let mut l = Layout::new();

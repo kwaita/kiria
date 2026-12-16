@@ -203,6 +203,13 @@ fn clock(d: Duration) -> String {
 
 // ------------------------------------------------------------------- tab
 
+enum Raster {
+    Idle,
+    Loading(Receiver<Result<(egui::ColorImage, (u32, u32)), String>>),
+    Ready(egui::TextureHandle),
+    Failed(String),
+}
+
 pub struct Media {
     pub id: u64,
     pub path: PathBuf,
@@ -212,6 +219,7 @@ pub struct Media {
     size: Option<(f32, f32)>,
     bytes: u64,
     audio: Option<AudioPlayer>,
+    raster: Raster,
 }
 
 impl Media {
@@ -225,7 +233,7 @@ impl Media {
                 a.toggle();
             }
         }
-        Self { id, path: path.to_path_buf(), kind, zoom: None, size, bytes, audio }
+        Self { id, path: path.to_path_buf(), kind, zoom: None, size, bytes, audio, raster: Raster::Idle }
     }
 
     pub fn name(&self) -> String {
@@ -237,6 +245,23 @@ impl Media {
             a.stop();
         }
     }
+}
+
+fn is_svg(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+/// Decodes a raster image (format sniffed from the content, not the extension).
+fn decode(path: &Path) -> Result<(egui::ColorImage, (u32, u32)), String> {
+    let mut img = image::open(path).map_err(|e| e.to_string())?;
+    let dims = (img.width(), img.height());
+    const MAX: u32 = 8192;
+    if img.width() > MAX || img.height() > MAX {
+        img = img.resize(MAX, MAX, image::imageops::FilterType::Triangle);
+    }
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok((egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), dims))
 }
 
 fn image_size(path: &Path) -> Option<(f32, f32)> {
@@ -305,6 +330,42 @@ fn toolbar_button(ui: &mut egui::Ui, icon: &str, tip: &str) -> bool {
 fn show_image(ui: &mut egui::Ui, m: &mut Media) {
     let ctx = ui.ctx().clone();
     let muted = theme::color(&ctx, ColorRole::OnSurfaceVariant);
+    let svg = is_svg(&m.path);
+    if !svg {
+        if matches!(m.raster, Raster::Idle) {
+            let (tx, rx) = channel();
+            let p = m.path.clone();
+            let c2 = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(decode(&p));
+                c2.request_repaint();
+            });
+            m.raster = Raster::Loading(rx);
+        }
+        if let Raster::Loading(rx) = &m.raster {
+            match rx.try_recv() {
+                Ok(Ok((img, dims))) => {
+                    m.size = Some((dims.0 as f32, dims.1 as f32));
+                    let tex = ctx.load_texture(format!("kiria-img-{}", m.id), img, egui::TextureOptions::LINEAR);
+                    m.raster = Raster::Ready(tex);
+                }
+                Ok(Err(e)) => m.raster = Raster::Failed(e),
+                Err(_) => {}
+            }
+        }
+        if let Raster::Failed(e) = &m.raster {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(material_symbol_text("broken_image")).size(48.0).color(muted));
+                ui.add_space(6.0);
+                ui.label(RichText::new("This image can't be displayed").size(16.0).strong());
+                ui.add_space(4.0);
+                ui.label(RichText::new(e.as_str()).size(12.5).color(Color32::from_rgb(0xE5, 0x39, 0x35)));
+                ui.label(RichText::new(m.path.display().to_string()).size(11.5).color(muted));
+            });
+            return;
+        }
+    }
     let native = m.size.unwrap_or((512.0, 512.0));
     let avail_for_fit = ui.available_size() - vec2(0.0, 44.0);
     let fit = ((avail_for_fit.x - 24.0) / native.0).min((avail_for_fit.y - 24.0) / native.1).clamp(0.01, 1.0);
@@ -363,7 +424,18 @@ fn show_image(ui: &mut egui::Ui, m: &mut Media) {
                 }
             }
         }
-        ui.put(rect, egui::Image::new(uri).fit_to_exact_size(size));
+        match &m.raster {
+            Raster::Ready(tex) if !svg => {
+                let st = egui::load::SizedTexture::new(tex.id(), tex.resolution_vec2());
+                ui.put(rect, egui::Image::new(st).fit_to_exact_size(size));
+            }
+            Raster::Loading(_) => {
+                ui.put(rect, egui::Spinner::new());
+            }
+            _ => {
+                ui.put(rect, egui::Image::new(uri).fit_to_exact_size(size));
+            }
+        }
     });
 }
 

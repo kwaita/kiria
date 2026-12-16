@@ -1,8 +1,8 @@
 [package]
 name = "kiria"
-version = "0.3.0"
+version = "0.1.0"
 edition = "2021"
-description = "Kiria - a small code editor built with egui and Material 3"
+description = "a small code editor built with egui and Material 3"
 
 [dependencies]
 eframe = { git = "https://github.com/emilk/egui", default-features = false, features = [
@@ -24,7 +24,6 @@ rodio = { version = "=0.21.1", default-features = true }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
 
 [features]
-# Load http(s) images in Markdown previews (needs a C toolchain + cmake to build).
 remote-images = ["egui_extras/http"]
 
 [profile.release]
