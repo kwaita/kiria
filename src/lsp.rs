@@ -54,7 +54,7 @@ impl LspManager {
         rev: u64,
         custom_command: &str,
     ) {
-        if lang == Lang::None {
+        if !server_supported(lang, custom_command) {
             return;
         }
         let key = (root.to_path_buf(), lang);
@@ -119,6 +119,7 @@ struct Client {
     queued_docs: HashMap<PathBuf, (String, u64)>,
     open_docs: HashMap<PathBuf, u64>,
     queued_requests: Vec<Value>,
+    settings: Value,
 }
 
 struct RawEvent {
@@ -199,6 +200,7 @@ impl Client {
             queued_docs: HashMap::new(),
             open_docs: HashMap::new(),
             queued_requests: Vec::new(),
+            settings: server_settings(lang),
         };
         client.send(json!({
             "jsonrpc": "2.0",
@@ -320,6 +322,10 @@ impl Client {
                     if id == 1 && error.is_none() {
                         self.ready = true;
                         let _ = self.notify("initialized", json!({}));
+                        let _ = self.notify(
+                            "workspace/didChangeConfiguration",
+                            json!({"settings": self.settings}),
+                        );
                         let docs = std::mem::take(&mut self.queued_docs);
                         for (path, (text, rev)) in docs {
                             self.sync_document(&path, &text, rev);
@@ -375,6 +381,36 @@ fn server_command(lang: Lang) -> Option<(String, Vec<String>)> {
         program.to_owned(),
         args.iter().map(|s| (*s).to_owned()).collect(),
     ))
+}
+
+fn server_supported(lang: Lang, custom_command: &str) -> bool {
+    lang != Lang::None && (!custom_command.trim().is_empty() || server_command(lang).is_some())
+}
+
+fn server_settings(lang: Lang) -> Value {
+    match lang {
+        Lang::Python => {
+            let excluded = [
+                "**/venv/**",
+                "**/.venv/**",
+                "**/__pycache__/**",
+                "**/build/**",
+                "**/dist/**",
+            ];
+            json!({
+                "python": {"analysis": {"exclude": excluded}},
+                "basedpyright": {"analysis": {"exclude": excluded}}
+            })
+        }
+        Lang::Rust => json!({
+            "rust-analyzer": {
+                "files": {
+                    "excludeDirs": ["venv", ".venv", "__pycache__", "build", "dist", "target"]
+                }
+            }
+        }),
+        _ => json!({}),
+    }
 }
 
 pub fn position(text: &str, char_offset: usize) -> Value {
@@ -530,6 +566,30 @@ mod tests {
             "basedpyright-langserver"
         );
         assert!(server_command(Lang::Markdown).is_none());
+    }
+
+    #[test]
+    fn only_supported_files_start_a_default_server() {
+        assert!(server_supported(Lang::Rust, ""));
+        assert!(!server_supported(Lang::Markdown, ""));
+        assert!(!server_supported(Lang::None, "custom-lsp"));
+        assert!(server_supported(Lang::Markdown, "custom-lsp"));
+    }
+
+    #[test]
+    fn language_server_settings_exclude_generated_and_environment_dirs() {
+        let python = server_settings(Lang::Python);
+        assert!(python["python"]["analysis"]["exclude"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path == "**/__pycache__/**"));
+        let rust = server_settings(Lang::Rust);
+        assert!(rust["rust-analyzer"]["files"]["excludeDirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path == "target"));
     }
 
     #[test]

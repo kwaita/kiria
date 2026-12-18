@@ -291,7 +291,7 @@ impl Terminal {
 
         // ---- paint
         let painter = ui.painter().with_clip_rect(full);
-        let Ok(mut parser) = self.parser.lock() else { return act };
+        let Ok(parser) = self.parser.lock() else { return act };
         let scrollback = parser.screen().scrollback();
         let screen = parser.screen();
         let (srows, scols) = screen.size();

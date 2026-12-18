@@ -218,8 +218,6 @@ pub struct App {
     /// Tabs to close once the panes have finished drawing. Closing one while the
     /// layout tree is borrowed out for rendering would be overwritten.
     pending_close: Vec<Tab>,
-    /// The file last revealed in the explorer.
-    last_reveal: Option<PathBuf>,
     sync: HashMap<u64, ScrollSync>,
     /// Syntax problem under the caret (shown in the status bar).
     problem: Option<String>,
@@ -231,6 +229,28 @@ pub struct App {
     window: WindowState,
     last_session_json: String,
     last_persist: Instant,
+}
+
+fn apply_search_replacements(
+    text: &str,
+    hits: &[workspace_search::Match],
+    search: &WorkspaceSearch,
+) -> Option<String> {
+    let mut edits = hits.to_vec();
+    edits.sort_by_key(|hit| std::cmp::Reverse(hit.start));
+    if edits
+        .iter()
+        .any(|hit| text.get(hit.start..hit.end) != Some(hit.matched.as_str()))
+    {
+        return None;
+    }
+
+    let mut updated = text.to_owned();
+    for hit in edits {
+        let replacement = search.replacement_for(&hit.matched)?;
+        updated.replace_range(hit.start..hit.end, &replacement);
+    }
+    Some(updated)
 }
 
 impl App {
@@ -284,7 +304,6 @@ impl App {
             pending_open: Vec::new(),
             branch_menu: None,
             pending_close: Vec::new(),
-            last_reveal: None,
             sync: HashMap::new(),
             problem: None,
             drag: None,
@@ -570,16 +589,6 @@ impl App {
         }
     }
 
-    /// The file behind the focused pane's active tab: a document, the document
-    /// being previewed, or an image / audio file.
-    fn active_path(&self) -> Option<PathBuf> {
-        match self.panes.active_tab() {
-            Some(Tab::Media(id)) => self.media.iter().find(|m| m.id == id).map(|m| m.path.clone()),
-            Some(t) => self.docs.iter().find(|d| d.id == t.doc_id()).and_then(|d| d.path.clone()),
-            None => self.docs.get(self.active).and_then(|d| d.path.clone()),
-        }
-    }
-
     fn sync_active_if_needed(&mut self) {
         if !self.docs.is_empty() {
             self.sync_active();
@@ -595,8 +604,6 @@ impl App {
             }
             self.active = index;
             self.focus_editor = true;
-            let path = self.docs[index].path.clone();
-            self.explorer.reveal(path.as_deref());
         }
     }
 
@@ -729,8 +736,6 @@ impl App {
         self.panes.drop_tab(cur, Zone::Right, Tab::Doc(id));
         self.sync_active();
         self.focus_editor = true;
-        let p = self.active_path();
-        self.explorer.reveal(p.as_deref());
     }
 
     fn save_doc(&mut self, index: usize) -> bool {
@@ -786,9 +791,6 @@ impl App {
                     self.explorer.refresh();
                 }
                 self.git.poke();
-                if index == self.active {
-                    self.explorer.reveal(Some(&path));
-                }
                 true
             }
             Err(e) => {
@@ -821,8 +823,6 @@ impl App {
         if let Some(sess) = saved.filter(|_| self.docs.iter().all(|d| !d.dirty)) {
             self.restore_session(&sess);
         }
-        let active = self.active_path();
-        self.explorer.reveal(active.as_deref());
         self.search = SearchState::default();
         let s = dir.to_string_lossy().into_owned();
         self.settings.recent_folders.retain(|r| *r != s);
@@ -846,7 +846,6 @@ impl App {
         if self.docs.is_empty() {
             self.active = 0;
             self.find.open = false;
-            self.explorer.reveal(None);
         } else {
             self.sync_active();
             let a = self.active.min(self.docs.len() - 1);
@@ -985,7 +984,7 @@ impl App {
             GitAct::Refresh => self.git.poke(),
             GitAct::Diff(ch) => self.open_diff(diffview::Source::File(ch)),
             GitAct::OpenCommit(c) => {
-                self.open_diff(diffview::Source::Commit { hash: c.hash, short: c.short, subject: c.subject })
+                self.open_diff(diffview::Source::Commit { hash: c.hash, short: c.short })
             }
             GitAct::NewBranch => {
                 let dir = self.git.root().map(Path::to_path_buf).unwrap_or_default();
@@ -1265,8 +1264,6 @@ impl App {
             }
         }
         self.explorer.refresh();
-        let active = self.active_path();
-        self.explorer.reveal(active.as_deref());
         Ok(())
     }
 
@@ -1460,7 +1457,6 @@ impl App {
                 let on = self.settings.word_wrap;
                 self.say(format!("Word wrap {}", if on { "on" } else { "off" }));
             }
-            Action::NewTerminal => self.new_terminal(ctx),
             Action::ToggleTerminal => {
                 let on_terminal = matches!(
                     self.panes.active_tab(),
@@ -1572,7 +1568,6 @@ impl App {
                     self.say("Only document tabs can be pinned");
                 }
             }
-            Action::ToggleMinimap => {}
             Action::LivePreview => {
                 let Some(doc) = self.docs.get(self.active) else { return };
                 if doc.lang != crate::highlight::Lang::Markdown {
@@ -2130,11 +2125,6 @@ impl App {
             self.discord_rpc = None;
             return;
         }
-        let doc = self
-            .panes
-            .active_tab()
-            .and_then(|tab| self.docs.iter().find(|d| d.id == tab.doc_id()))
-            .or_else(|| self.docs.get(self.active));
         let workspace = self
             .explorer
             .root
@@ -2142,9 +2132,27 @@ impl App {
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "No workspace".into());
-        let (file, language) = doc
-            .map(|d| (d.name(), d.lang.name().to_owned()))
-            .unwrap_or_else(|| ("".into(), "Plain Text".into()));
+        let (file, language) = match self.panes.active_tab() {
+            Some(Tab::Media(id)) => self
+                .media
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| {
+                    let kind = match m.kind {
+                        media::MediaKind::Image => "Image",
+                        media::MediaKind::Audio => "Audio",
+                    };
+                    (format!("{kind}: {}", m.name()), kind.to_owned())
+                })
+                .unwrap_or_else(|| ("".into(), "Welcome Screen".into())),
+            Some(Tab::Doc(id) | Tab::Preview(id)) => self
+                .docs
+                .iter()
+                .find(|d| d.id == id)
+                .map(|d| (d.name(), d.lang.name().to_owned()))
+                .unwrap_or_else(|| ("".into(), "Welcome Screen".into())),
+            Some(Tab::Panel(_)) | None => ("".into(), "Welcome Screen".into()),
+        };
         let presence = self.discord_rpc.get_or_insert_with(Presence::new);
         presence.update(&workspace, &file, &language);
         let error = presence.poll_error();
@@ -2193,7 +2201,10 @@ impl App {
             workspace_search::Action::Open(path) => self.open_path(&path),
             workspace_search::Action::Ignore(hit) => self.workspace_search.ignore(&hit),
             workspace_search::Action::Replace(hit) => {
-                let replacement = self.workspace_search.replacement.clone();
+                let Some(replacement) = self.workspace_search.replacement_for(&hit.matched) else {
+                    self.say("Could not build the regular expression replacement.");
+                    return;
+                };
                 if let Some(index) = self.docs.iter().position(|d| d.path.as_deref() == Some(hit.path.as_path())) {
                     if self.docs[index].text.get(hit.start..hit.end) != Some(hit.matched.as_str()) {
                         self.say("That search result is out of date; refresh the search and try again.");
@@ -2224,14 +2235,65 @@ impl App {
                         Err(e) => self.say(format!("Could not read {}: {e}", display_name(&hit.path))),
                     }
                 }
-                self.workspace_search.request_scan(
-                    self.explorer.root.clone(),
-                    &self.explorer.files,
-                    &self.docs,
-                    true,
-                );
+                self.request_workspace_search_scan();
             }
+            workspace_search::Action::ReplaceAll(hits) => self.workspace_search_replace_all(hits),
         }
+    }
+
+    fn request_workspace_search_scan(&mut self) {
+        self.workspace_search.request_scan(
+            self.explorer.root.clone(),
+            &self.explorer.files,
+            &self.docs,
+            true,
+        );
+    }
+
+    fn workspace_search_replace_all(&mut self, hits: Vec<workspace_search::Match>) {
+        let mut grouped: HashMap<PathBuf, Vec<workspace_search::Match>> = HashMap::new();
+        for hit in hits {
+            grouped.entry(hit.path.clone()).or_default().push(hit);
+        }
+        for (path, hits) in grouped {
+            if let Some(index) = self.docs.iter().position(|d| d.path.as_deref() == Some(path.as_path())) {
+                let was_dirty = self.docs[index].dirty;
+                let Some(updated) = apply_search_replacements(
+                    &self.docs[index].text,
+                    &hits,
+                    &self.workspace_search,
+                ) else {
+                    self.say(format!("Search results in {} are out of date; refresh and try again.", display_name(&path)));
+                    continue;
+                };
+                self.docs[index].text = updated;
+                self.docs[index].touch();
+                if !was_dirty {
+                    self.save_doc(index);
+                }
+            } else {
+                let text = match fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        self.say(format!("Could not read {}: {error}", display_name(&path)));
+                        continue;
+                    }
+                };
+                let Some(updated) =
+                    apply_search_replacements(&text, &hits, &self.workspace_search)
+                else {
+                    self.say(format!("Search results in {} are out of date; refresh and try again.", display_name(&path)));
+                    continue;
+                };
+                if let Err(error) = fs::write(&path, updated) {
+                    self.say(format!("Could not replace in {}: {error}", display_name(&path)));
+                    continue;
+                }
+                self.git.poke();
+            }
+            self.workspace_search.clear_ignored_for(&path);
+        }
+        self.request_workspace_search_scan();
     }
 
     fn debugger_action(&mut self, action: debugger::Action) {
@@ -2310,25 +2372,6 @@ impl App {
                     if resp.on_hover_text(tip).clicked() {
                         self.side_tab = tab;
                     }
-                }
-                if self.side_tab == SideTab::Explorer {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(icon_button_standard("folder_open"))
-                            .on_hover_text("Open Folder…")
-                            .clicked()
-                        {
-                            actions.push(Action::OpenFolder);
-                        }
-                        if self.explorer.root.is_some()
-                            && ui
-                                .add(icon_button_standard("refresh"))
-                                .on_hover_text("Refresh")
-                                .clicked()
-                        {
-                            self.explorer.refresh();
-                        }
-                    });
                 }
             },
         );
@@ -3320,6 +3363,10 @@ impl App {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    let input_count = if self.find.show_replace { 2.0 } else { 1.0 };
+                    let reserved = if self.find.show_replace { 390.0 } else { 300.0 };
+                    let input_width =
+                        ((ui.available_width() - reserved) / input_count).max(80.0);
                     let icon = if self.find.show_replace { "expand_more" } else { "chevron_right" };
                     if ui
                         .add(icon_button_standard(icon).size(egui_material3::IconButtonSize::ExtraSmall))
@@ -3329,11 +3376,11 @@ impl App {
                         self.find.show_replace = !self.find.show_replace;
                     }
 
-                    let q = ui.add(
+                    let q = ui.add_sized(
+                        [input_width, 26.0],
                         egui::TextEdit::singleline(&mut self.find.query)
                             .id(find_id)
                             .hint_text("Find")
-                            .desired_width(260.0)
                             .margin(Margin::symmetric(8, 5)),
                     );
                     if self.find.focus_query {
@@ -3360,7 +3407,7 @@ impl App {
                         format!("{} of {}", self.find.current.map_or(0, |c| c + 1), self.find.chars.len())
                     };
                     ui.add_sized(
-                        [78.0, 24.0],
+                        [58.0, 24.0],
                         egui::Label::new(RichText::new(count).size(12.5).color(
                             if self.find.chars.is_empty() && !self.find.query.is_empty() {
                                 c(ColorRole::Error)
@@ -3396,25 +3443,12 @@ impl App {
                     {
                         next = true;
                     }
-                    if ui
-                        .add(icon_button_standard("close").size(small))
-                        .on_hover_text("Close (Esc)")
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                });
-
-                if self.find.show_replace {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.add_space(53.0);
-                        let r = ui.add(
+                    if self.find.show_replace {
+                        let r = ui.add_sized(
+                            [input_width, 26.0],
                             egui::TextEdit::singleline(&mut self.find.replacement)
                                 .id(repl_id)
                                 .hint_text("Replace with")
-                                .desired_width(260.0)
                                 .margin(Margin::symmetric(8, 5)),
                         );
                         if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -3424,14 +3458,29 @@ impl App {
                         if r.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                             close = true;
                         }
-                        if ui.add(egui::Button::new("Replace")).clicked() {
+                        if ui
+                            .add(icon_button_standard("done").size(small))
+                            .on_hover_text("Replace current match")
+                            .clicked()
+                        {
                             replace = true;
                         }
-                        if ui.add(egui::Button::new("Replace All")).clicked() {
+                        if ui
+                            .add(icon_button_standard("done_all").size(small))
+                            .on_hover_text("Replace all matches")
+                            .clicked()
+                        {
                             replace_all = true;
                         }
-                    });
-                }
+                    }
+                    if ui
+                        .add(icon_button_standard("close").size(small))
+                        .on_hover_text("Close (Esc)")
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
             });
 
         if next {
@@ -4514,13 +4563,6 @@ impl eframe::App for App {
             self.lsp.clear();
         } else {
             self.lsp_tick();
-        }
-
-        // One highlighted row in the explorer: the file of the active tab.
-        let ap = self.active_path();
-        if ap != self.last_reveal {
-            self.explorer.reveal(ap.as_deref());
-            self.last_reveal = ap;
         }
 
         // Status bar.

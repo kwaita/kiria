@@ -1,8 +1,12 @@
 //! Opt-in Discord Rich Presence, sent through the local Discord IPC client.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use discord_rich_presence::{activity::Activity, DiscordIpc, DiscordIpcClient};
+use discord_rich_presence::{
+    activity::{Activity, Timestamps},
+    DiscordIpc, DiscordIpcClient,
+};
 
 const APP_ID: &str = "1583495319209902193";
 
@@ -21,6 +25,11 @@ impl Presence {
     pub fn new() -> Self {
         let (tx, rx) = channel();
         let (error_tx, errors) = channel();
+        let started_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
         std::thread::spawn(move || {
             let mut client: Option<DiscordIpcClient> = None;
             while let Ok(message) = rx.recv() {
@@ -36,7 +45,10 @@ impl Presence {
                                 }
                             }
                         }
-                        let activity = Activity::new().details(&details).state(&state);
+                        let activity = Activity::new()
+                            .details(&details)
+                            .state(&state)
+                            .timestamps(Timestamps::new().start(started_at));
                         let failed = if let Some(connection) = &mut client {
                             if let Err(error) = connection.set_activity(activity) {
                                 let _ = error_tx.send(format!("Discord RPC: {error}"));
@@ -104,7 +116,7 @@ impl Drop for Presence {
 fn activity_text(workspace: &str, file: &str, language: &str) -> (String, String) {
     let details = clip(
         if file.is_empty() {
-            "No file open"
+            "Welcome Screen"
         } else {
             file
         },
@@ -130,7 +142,11 @@ mod tests {
         );
         assert_eq!(
             activity_text("No workspace", "", "Plain Text"),
-            ("No file open".into(), "No workspace · Plain Text".into())
+            ("Welcome Screen".into(), "No workspace · Plain Text".into())
+        );
+        assert_eq!(
+            activity_text("kiria", "Image: cover.png", "Image"),
+            ("Image: cover.png".into(), "kiria · Image".into())
         );
     }
 

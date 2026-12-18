@@ -1006,7 +1006,7 @@ fn yaml_value(s: &str, b: &[u8], mut p: usize, le: usize, base: usize, out: &mut
                 }
                 let word = s[p..e].trim_end();
                 let kind = match word {
-                    "true" | "false" | "null" | "~" | "True" | "False" | "yes" | "no" => Some(Kind::Constant),
+                    "true" | "false" | "null" | "~" | "True" | "False" | "eframe" | "no" => Some(Kind::Constant),
                     w if w.parse::<f64>().is_ok() => Some(Kind::Number),
                     _ => None,
                 };

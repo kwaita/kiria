@@ -42,7 +42,7 @@ pub struct DiffFile {
 pub enum Source {
     /// A file in the work tree, against HEAD.
     File(Change),
-    Commit { hash: String, short: String, subject: String },
+    Commit { hash: String, short: String },
 }
 
 pub struct DiffView {

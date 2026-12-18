@@ -125,26 +125,6 @@ impl Explorer {
         }
     }
 
-    /// Marks `path` as the only selected file and expands its parents.
-    pub fn reveal(&mut self, path: Option<&Path>) {
-        self.selected = None;
-        let (Some(path), Some(root)) = (path, self.root.as_ref()) else {
-            return;
-        };
-        if !path.starts_with(root) {
-            return;
-        }
-        let mut parent = path.parent();
-        while let Some(p) = parent {
-            self.expanded.insert(p.to_path_buf());
-            if p == root {
-                break;
-            }
-            parent = p.parent();
-        }
-        self.selected = Some(path.to_path_buf());
-    }
-
     /// Feeds Git's changed files in, to draw `U` / `M` badges.
     pub fn set_git(&mut self, repo_root: Option<&Path>, changes: &[Change]) {
         self.badges.clear();

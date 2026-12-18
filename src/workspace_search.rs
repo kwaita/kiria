@@ -5,7 +5,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, vec2, RichText};
+use egui_material3::material_symbol::material_symbol_text;
+use regex::{Regex, RegexBuilder};
 
 use crate::docs::Doc;
 use crate::theme;
@@ -46,6 +48,7 @@ pub enum Action {
     Open(PathBuf),
     Ignore(Match),
     Replace(Match),
+    ReplaceAll(Vec<Match>),
 }
 
 #[derive(Default)]
@@ -56,11 +59,16 @@ pub struct WorkspaceSearch {
     matches: Vec<Match>,
     ignored: HashSet<MatchKey>,
     requested_query: String,
+    requested_case_sensitive: bool,
+    requested_regex: bool,
     requested_root: Option<PathBuf>,
     requested_revisions: Vec<(u64, u64)>,
     receiver: Option<Receiver<Vec<Match>>>,
     pub scanning: bool,
     pub case_sensitive: bool,
+    pub use_regex: bool,
+    error: Option<String>,
+    matcher: Option<Regex>,
 }
 
 impl WorkspaceSearch {
@@ -77,25 +85,56 @@ impl WorkspaceSearch {
             self.ignored.clear();
             self.receiver = None;
             self.scanning = false;
+            self.error = None;
+            self.matcher = None;
             self.requested_query.clear();
             return;
         }
         let changed = self.query != self.requested_query
+            || self.case_sensitive != self.requested_case_sensitive
+            || self.use_regex != self.requested_regex
             || root != self.requested_root
             || revisions != self.requested_revisions;
         if !force && !changed {
             return;
         }
 
-        if self.query != self.requested_query {
+        if self.query != self.requested_query
+            || self.case_sensitive != self.requested_case_sensitive
+            || self.use_regex != self.requested_regex
+        {
             self.ignored.clear();
         }
         self.requested_query.clone_from(&self.query);
+        self.requested_case_sensitive = self.case_sensitive;
+        self.requested_regex = self.use_regex;
         self.requested_root = root;
         self.requested_revisions = revisions;
 
         let query = self.query.clone();
         let case_sensitive = self.case_sensitive;
+        let use_regex = self.use_regex;
+        let pattern = if use_regex {
+            query.clone()
+        } else {
+            regex::escape(&query)
+        };
+        let regex = match RegexBuilder::new(&pattern)
+            .case_insensitive(!case_sensitive)
+            .build()
+        {
+            Ok(regex) => regex,
+            Err(error) => {
+                self.matches.clear();
+                self.receiver = None;
+                self.scanning = false;
+                self.error = Some(error.to_string());
+                self.matcher = None;
+                return;
+            }
+        };
+        self.error = None;
+        self.matcher = Some(regex.clone());
         let paths = files.to_vec();
         let open_docs: HashMap<PathBuf, String> = docs
             .iter()
@@ -103,7 +142,7 @@ impl WorkspaceSearch {
             .collect();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(scan(&paths, &open_docs, &query, case_sensitive));
+            let _ = tx.send(scan(&paths, &open_docs, regex));
         });
         self.receiver = Some(rx);
         self.scanning = true;
@@ -143,6 +182,18 @@ impl WorkspaceSearch {
         self.ignored.retain(|key| key.path != path);
     }
 
+    pub fn replacement_for(&self, matched: &str) -> Option<String> {
+        if !self.use_regex {
+            return Some(self.replacement.clone());
+        }
+        let regex = self.matcher.as_ref()?;
+        Some(
+            regex
+                .replace(matched, self.replacement.as_str())
+                .into_owned(),
+        )
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) -> (Vec<Action>, bool) {
         let mut actions = Vec::new();
         let mut rescan = false;
@@ -150,39 +201,70 @@ impl WorkspaceSearch {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.heading("Search");
-                if ui.button("↻").on_hover_text("Refresh results").clicked() {
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                let field_width = ((ui.available_width() - 120.0) / 2.0).max(56.0);
+                let query = ui.add_sized(
+                    [field_width, 26.0],
+                    egui::TextEdit::singleline(&mut self.query).hint_text("Search in files"),
+                );
+                if query.changed() {
                     rescan = true;
                 }
-            });
-            let query = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("Search in files")
-                    .desired_width(f32::INFINITY),
-            );
-            if query.changed() {
-                rescan = true;
-            }
-            ui.horizontal(|ui| {
-                let replacement = ui.add(
-                    egui::TextEdit::singleline(&mut self.replacement)
-                        .hint_text("Replace")
-                        .desired_width(f32::INFINITY),
+                let replacement = ui.add_sized(
+                    [field_width, 26.0],
+                    egui::TextEdit::singleline(&mut self.replacement).hint_text("Replace with"),
                 );
                 if replacement.changed() {
                     self.replacement_active = true;
                     ui.ctx().request_repaint();
                 }
                 if ui
-                    .selectable_label(self.case_sensitive, "Aa")
+                    .add_enabled(
+                        self.replacement_active && !self.matches.is_empty(),
+                        egui::Button::new(material_symbol_text("swap_horiz"))
+                            .min_size(vec2(26.0, 26.0)),
+                    )
+                    .on_hover_text("Replace all matches")
+                    .clicked()
+                {
+                    actions.push(Action::ReplaceAll(self.matches.clone()));
+                }
+                if ui
+                    .add_sized(
+                        [26.0, 26.0],
+                        egui::Button::new(material_symbol_text("match_case"))
+                            .selected(self.case_sensitive)
+                            .min_size(vec2(26.0, 26.0)),
+                    )
                     .on_hover_text("Match case")
                     .clicked()
                 {
                     self.case_sensitive = !self.case_sensitive;
                     rescan = true;
                 }
+                if ui
+                    .add_sized(
+                        [26.0, 26.0],
+                        egui::Button::new(material_symbol_text("regular_expression"))
+                            .selected(self.use_regex)
+                            .min_size(vec2(26.0, 26.0)),
+                    )
+                    .on_hover_text("Use regular expression")
+                    .clicked()
+                {
+                    self.use_regex = !self.use_regex;
+                    rescan = true;
+                }
             });
             ui.separator();
-            if self.scanning {
+            if let Some(error) = &self.error {
+                ui.colored_label(
+                    egui::Color32::RED,
+                    format!("Invalid regular expression: {error}"),
+                );
+            } else if self.scanning {
                 ui.label(RichText::new("Searching…").color(theme::color(
                     ui.ctx(),
                     egui_material3::ColorRole::OnSurfaceVariant,
@@ -203,7 +285,9 @@ impl WorkspaceSearch {
                             &hit.line_text,
                             hit.start - hit.line_start,
                             hit.end - hit.line_start,
-                            &self.replacement,
+                            &self
+                                .replacement_for(&hit.matched)
+                                .unwrap_or_else(|| self.replacement.clone()),
                         );
                         ui.group(|ui| {
                             let name = hit
@@ -250,12 +334,7 @@ impl WorkspaceSearch {
     }
 }
 
-fn scan(
-    files: &[PathBuf],
-    open_docs: &HashMap<PathBuf, String>,
-    query: &str,
-    case_sensitive: bool,
-) -> Vec<Match> {
+fn scan(files: &[PathBuf], open_docs: &HashMap<PathBuf, String>, regex: Regex) -> Vec<Match> {
     let mut out = Vec::new();
     for path in files {
         if out.len() >= MAX_MATCHES {
@@ -281,13 +360,11 @@ fn scan(
         for (line_idx, line) in text.split('\n').enumerate() {
             let mut cursor = 0usize;
             while cursor <= line.len() && out.len() < MAX_MATCHES {
-                let found = if case_sensitive || !query.is_ascii() {
-                    line[cursor..].find(query).map(|p| cursor + p)
-                } else {
-                    find_ascii_case_insensitive(&line[cursor..], query).map(|p| cursor + p)
+                let Some(found) = regex.find(&line[cursor..]) else {
+                    break;
                 };
-                let Some(start) = found else { break };
-                let end = start + query.len();
+                let start = cursor + found.start();
+                let end = cursor + found.end();
                 out.push(Match {
                     path: path.clone(),
                     line: line_idx + 1,
@@ -297,7 +374,13 @@ fn scan(
                     line_text: line.to_owned(),
                     matched: line[start..end].to_owned(),
                 });
-                cursor = end.max(start + 1);
+                cursor = if end > start {
+                    end
+                } else if start < line.len() {
+                    start + line[start..].chars().next().unwrap().len_utf8()
+                } else {
+                    line.len() + 1
+                };
             }
             byte_offset += line.len() + 1;
             if out.len() >= MAX_MATCHES {
@@ -306,15 +389,6 @@ fn scan(
         }
     }
     out
-}
-
-fn find_ascii_case_insensitive(text: &str, query: &str) -> Option<usize> {
-    if query.is_empty() || text.len() < query.len() {
-        return None;
-    }
-    text.as_bytes()
-        .windows(query.len())
-        .position(|window| window.eq_ignore_ascii_case(query.as_bytes()))
 }
 
 fn preview_line(line: &str, start: usize, end: usize, replacement: &str) -> String {
@@ -342,8 +416,6 @@ mod tests {
 
     #[test]
     fn previews_and_case_matching_use_exact_byte_ranges() {
-        let text = "café foo FOO";
-        assert_eq!(find_ascii_case_insensitive(text, "foo"), Some(6));
         assert_eq!(preview_line("café foo", 6, 9, "bar"), "café bar");
     }
 
@@ -351,9 +423,45 @@ mod tests {
     fn scans_each_match_with_line_and_file_position() {
         let path = PathBuf::from("src/main.rs");
         let docs = HashMap::from([(path.clone(), "fn main() {\n let foo = foo;\n}".to_owned())]);
-        let hits = scan(&[path], &docs, "foo", true);
+        let hits = scan(
+            &[path],
+            &docs,
+            RegexBuilder::new("foo")
+                .case_insensitive(false)
+                .build()
+                .unwrap(),
+        );
         assert_eq!(hits.len(), 2);
         assert_eq!((hits[0].line, hits[0].start, hits[0].end), (2, 17, 20));
         assert_eq!((hits[1].line, hits[1].start, hits[1].end), (2, 23, 26));
+    }
+
+    #[test]
+    fn scan_supports_case_insensitive_and_regular_expression_matches() {
+        let path = PathBuf::from("src/main.rs");
+        let docs = HashMap::from([(path.clone(), "foo FOO foo42".to_owned())]);
+        let regex = RegexBuilder::new("foo\\w*")
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        let hits = scan(&[path], &docs, regex);
+        assert_eq!(
+            hits.iter()
+                .map(|hit| hit.matched.as_str())
+                .collect::<Vec<_>>(),
+            ["foo", "FOO", "foo42"]
+        );
+    }
+
+    #[test]
+    fn regex_replacement_expands_capture_groups() {
+        let mut search = WorkspaceSearch {
+            query: "(foo)(\\w*)".into(),
+            replacement: "$2-$1".into(),
+            use_regex: true,
+            ..WorkspaceSearch::default()
+        };
+        search.matcher = Some(Regex::new(&search.query).unwrap());
+        assert_eq!(search.replacement_for("foo42").as_deref(), Some("42-foo"));
     }
 }
