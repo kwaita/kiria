@@ -34,17 +34,25 @@ pub enum TermAct {
 /// The shell to start: PowerShell on Windows, `$SHELL` elsewhere.
 pub fn default_shell() -> (String, Vec<String>) {
     if cfg!(windows) {
-        let has = |n: &str| {
+        let in_path = |n: &str| {
             std::env::var_os("PATH")
-                .map(|p| std::env::split_paths(&p).any(|d| d.join(n).exists()))
-                .unwrap_or(false)
+                .and_then(|p| std::env::split_paths(&p).map(|d| d.join(n)).find(|p| p.is_file()))
         };
-        if has("pwsh.exe") {
-            ("pwsh.exe".into(), vec!["-NoLogo".into()])
-        } else if has("powershell.exe") {
-            ("powershell.exe".into(), vec!["-NoLogo".into()])
+        if let Some(path) = in_path("pwsh.exe") {
+            (path.to_string_lossy().into_owned(), vec!["-NoLogo".into()])
+        } else if let Some(path) = in_path("powershell.exe") {
+            (path.to_string_lossy().into_owned(), vec!["-NoLogo".into()])
+        } else if let Some(windows) = std::env::var_os("WINDIR") {
+            let path = PathBuf::from(windows).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+            if path.is_file() {
+                (path.to_string_lossy().into_owned(), vec!["-NoLogo".into()])
+            } else {
+                let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+                (shell.to_string_lossy().into_owned(), vec![])
+            }
         } else {
-            ("cmd.exe".into(), vec![])
+            let shell = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+            (shell.to_string_lossy().into_owned(), vec![])
         }
     } else {
         let sh = std::env::var("SHELL").ok().filter(|s| Path::new(s).exists()).unwrap_or_else(|| {
@@ -512,6 +520,26 @@ mod tests {
         assert_eq!(ansi256(196, true), Color32::from_rgb(255, 0, 0));
         assert_eq!(ansi256(232, true), Color32::from_rgb(8, 8, 8));
         assert_eq!(ansi256(1, true), Color32::from_rgb(0xcd, 0x31, 0x31));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_windows_shell_runs_commands() {
+        let ctx = egui::Context::default();
+        let cwd = std::env::current_dir().unwrap();
+        let mut t = Terminal::spawn(1, "t".into(), &cwd, &ctx).unwrap();
+        t.send("echo kiria-terminal-ok\r");
+        let mut seen = false;
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let p = t.parser.lock().unwrap();
+            if p.screen().contents().contains("kiria-terminal-ok") {
+                seen = true;
+                break;
+            }
+        }
+        assert!(seen, "shell output reached the screen model");
+        t.send("exit\r");
     }
 
     #[cfg(unix)]
