@@ -29,7 +29,10 @@ pub fn check(lang: Lang, text: &str) -> Vec<Diag> {
             v
         }
         Lang::Html => check_html(text),
-        Lang::Markdown | Lang::None => Vec::new(),
+        Lang::Rust | Lang::Sql => check_brackets(text, lang, false),
+        Lang::Toml => check_toml(text),
+        Lang::Yaml => check_yaml(text),
+        Lang::Shell | Lang::Markdown | Lang::None => Vec::new(),
     };
     for x in &mut d {
         clamp_to_line(text, x);
@@ -77,6 +80,32 @@ fn mask(text: &str, lang: Lang) -> (String, Vec<(usize, usize, Kind)>) {
         }
     }
     (String::from_utf8_lossy(&b).into_owned(), spans)
+}
+
+// ------------------------------------------------------------ TOML / YAML
+
+fn check_toml(text: &str) -> Vec<Diag> {
+    match text.parse::<toml::Table>() {
+        Ok(_) => Vec::new(),
+        Err(e) => {
+            let msg = e.message().to_string();
+            let (start, end) = e.span().map(|r| (r.start, r.end)).unwrap_or((0, 1));
+            vec![diag(start, end.max(start + 1), format!("Invalid TOML: {msg}"))]
+        }
+    }
+}
+
+/// YAML forbids tabs in indentation.
+fn check_yaml(text: &str) -> Vec<Diag> {
+    let mut off = 0;
+    for line in text.split_inclusive('\n') {
+        let lead = line.len() - line.trim_start_matches([' ', '\t']).len();
+        if line[..lead].contains('\t') && !line.trim().is_empty() && !line.trim_start().starts_with('#') {
+            return vec![diag(off, off + lead.max(1), "YAML does not allow tabs for indentation")];
+        }
+        off += line.len();
+    }
+    Vec::new()
 }
 
 // ---------------------------------------------------------------------- JSON
@@ -490,6 +519,18 @@ mod tests {
         assert!(msgs(Lang::Html, "<p>a</b>")[0].contains("no matching"));
         assert!(msgs(Lang::Html, "<a href=\"x>t</a>")[0].contains("attribute"));
         assert!(msgs(Lang::Html, "<!-- x")[0].contains("comment"));
+    }
+
+    #[test]
+    fn rust_toml_yaml_sql() {
+        assert!(msgs(Lang::Rust, "fn main() { let c = '('; let s = \"{\"; }\n").is_empty());
+        assert!(msgs(Lang::Rust, "fn f<'a>(x: &'a str) -> &'a str { x }\n").is_empty());
+        assert!(msgs(Lang::Rust, "fn main() {\n    let x = 1;\n")[0].contains("never closed"));
+        assert!(msgs(Lang::Toml, "[a]\nb = 1\n").is_empty());
+        assert!(msgs(Lang::Toml, "[a]\nb = \n")[0].contains("TOML"));
+        assert!(msgs(Lang::Yaml, "a:\n  - b\n").is_empty());
+        assert!(msgs(Lang::Yaml, "a:\n\t- b\n")[0].contains("tabs"));
+        assert!(msgs(Lang::Sql, "SELECT (1 + 2;\n")[0].contains("never closed"));
     }
 
     #[test]

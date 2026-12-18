@@ -51,6 +51,8 @@ pub struct Doc {
     pub baseline: Option<String>,
     /// The file as it is at Git's HEAD; preferred over `baseline` when set.
     pub git_base: Option<String>,
+    /// A message for the status toast (set by the editor, shown by the app).
+    pub notice: Option<String>,
     /// Extra cursors besides the one egui's text widget owns.
     pub extra: Vec<Cur>,
     diff: Option<(u64, usize, Arc<LineDiff>)>,
@@ -78,6 +80,7 @@ impl Doc {
             cursor_char: 0,
             baseline: None,
             git_base: None,
+            notice: None,
             extra: Vec::new(),
             diff: None,
             diag: None,

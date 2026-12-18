@@ -52,6 +52,8 @@ pub struct Settings {
     pub show_change_markers: bool,
     /// Wavy red lines under invalid syntax.
     pub show_diagnostics: bool,
+    pub indent_guides: bool,
+    pub bracket_match: bool,
     pub trim_trailing_whitespace: bool,
     pub ensure_final_newline: bool,
 
@@ -76,6 +78,9 @@ pub struct Settings {
 
     // ---- window
     pub ui_scale: f32,
+    /// Most recently opened folders, newest first.
+    pub recent_folders: Vec<String>,
+    pub html_emmet: bool,
     pub show_status_bar: bool,
 }
 
@@ -98,6 +103,8 @@ impl Default for Settings {
             highlight_current_line: true,
             show_change_markers: true,
             show_diagnostics: true,
+            indent_guides: true,
+            bracket_match: true,
             trim_trailing_whitespace: false,
             ensure_final_newline: false,
             html_auto_close: true,
@@ -112,6 +119,8 @@ impl Default for Settings {
             media_volume: 0.8,
             media_autoplay: false,
             ui_scale: 1.0,
+            recent_folders: Vec::new(),
+            html_emmet: true,
             show_status_bar: true,
         }
     }
@@ -220,6 +229,30 @@ impl Session {
     pub fn save_json(json: &str) {
         write_atomic(&Self::path(), json.as_bytes());
     }
+
+    fn path_for(root: &str) -> PathBuf {
+        // FNV-1a: stable across runs (std's hasher is not).
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in root.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        config_dir().join("sessions").join(format!("{h:016x}.json"))
+    }
+
+    /// The session last used with this folder, if there is one.
+    pub fn load_for(root: &str) -> Option<Self> {
+        fs::read_to_string(Self::path_for(root)).ok().and_then(|s| serde_json::from_str(&s).ok())
+    }
+
+    pub fn save_json_for(root: &str, json: &str) {
+        write_atomic(&Self::path_for(root), json.as_bytes());
+    }
+}
+
+/// Where the user's shortcut overrides live.
+pub fn keybindings_path() -> PathBuf {
+    config_dir().join("keybindings.json")
 }
 
 // ------------------------------------------------------------------ recovery
@@ -278,4 +311,23 @@ pub fn recovery_list() -> Vec<RecoveredDoc> {
         .filter_map(|e| fs::read_to_string(e.path()).ok())
         .filter_map(|s| serde_json::from_str::<RecoveredDoc>(&s).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+
+    #[test]
+    fn each_folder_keeps_its_own_session() {
+        let root_a = format!("/tmp/kiria-test-a-{}", std::process::id());
+        let root_b = format!("/tmp/kiria-test-b-{}", std::process::id());
+        let mk = |tag: &str| Session { root: Some(tag.into()), active: 3, ..Session::default() };
+        Session::save_json_for(&root_a, &mk("A").to_json());
+        Session::save_json_for(&root_b, &mk("B").to_json());
+        assert_eq!(Session::load_for(&root_a).unwrap().root.as_deref(), Some("A"));
+        assert_eq!(Session::load_for(&root_b).unwrap().root.as_deref(), Some("B"));
+        assert!(Session::load_for("/tmp/kiria-never-opened").is_none());
+        let _ = fs::remove_file(Session::path_for(&root_a));
+        let _ = fs::remove_file(Session::path_for(&root_b));
+    }
 }

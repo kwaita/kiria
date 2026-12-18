@@ -11,12 +11,14 @@ pub enum Tab {
     Preview(u64),
     /// An image or audio file (the id comes from the same counter as documents).
     Media(u64),
+    /// A diff or terminal (see `panel.rs`).
+    Panel(u64),
 }
 
 impl Tab {
     pub fn doc_id(&self) -> u64 {
         match self {
-            Tab::Doc(i) | Tab::Preview(i) | Tab::Media(i) => *i,
+            Tab::Doc(i) | Tab::Preview(i) | Tab::Media(i) | Tab::Panel(i) => *i,
         }
     }
 }
@@ -219,6 +221,7 @@ impl Layout {
                         Tab::Doc(_) => SessionTab::Doc(path),
                         Tab::Preview(_) => SessionTab::Preview(path),
                         Tab::Media(_) => SessionTab::Media(path),
+                        Tab::Panel(_) => continue,
                     });
                 }
                 if tabs.is_empty() {
@@ -460,10 +463,11 @@ mod tests {
             let mut log = Vec::new();
             for _ in 0..40 {
                 let id = rnd(6) + 1;
-                let tab = match rnd(3) {
+                let tab = match rnd(4) {
                     0 => Tab::Doc(id),
                     1 => Tab::Preview(id),
-                    _ => Tab::Media(id + 10),
+                    2 => Tab::Media(id + 10),
+                    _ => Tab::Panel(id + 20),
                 };
                 let pane = l.panes[rnd(l.panes.len() as u64) as usize].id;
                 let zone = [Zone::Center, Zone::Left, Zone::Right, Zone::Top, Zone::Bottom][rnd(5) as usize];

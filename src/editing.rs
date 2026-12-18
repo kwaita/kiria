@@ -41,6 +41,8 @@ pub struct Cfg {
     pub html_self_close_void: bool,
     /// HTML: Enter between `<div>|</div>` opens an indented block.
     pub html_indent_between: bool,
+    /// HTML: Tab expands an Emmet abbreviation before the caret.
+    pub html_emmet: bool,
 }
 
 impl Cfg {
@@ -164,6 +166,77 @@ pub fn apply(op: &Op, text: &mut String, curs: &mut Vec<Cur>, cfg: &Cfg) -> bool
         *text = ch.into_iter().collect();
     }
     changed
+}
+
+/// Tab after an abbreviation such as `ul>li*3` expands it.
+fn emmet_on_tab(ch: &mut Vec<char>, c: Cur, cfg: &Cfg) -> Option<(Cur, isize, bool)> {
+    let pos = c.lo();
+    let ls = line_start(ch, pos);
+    let mut s = pos;
+    while s > ls && !ch[s - 1].is_whitespace() {
+        s -= 1;
+    }
+    let abbrev: String = ch[s..pos].iter().collect();
+    if abbrev.is_empty() || abbrev.contains('<') || !crate::emmet::looks_like(&abbrev) {
+        return None;
+    }
+    // Not while typing inside a tag: an earlier '<' on this line with no '>' after it.
+    let before: String = ch[ls..s].iter().collect();
+    if let Some(lt) = before.rfind('<') {
+        if !before[lt..].contains('>') {
+            return None;
+        }
+    }
+    let unit: String = cfg.unit().iter().collect();
+    let expanded = crate::emmet::expand(&abbrev, &unit)?;
+    let indent: String = ch[ls..s].iter().take_while(|c| **c == ' ' || **c == '\t').collect();
+    let text = expanded.replace('\n', &format!("\n{indent}"));
+    let caret_at = text.chars().position(|c| c == crate::emmet::CARET).unwrap_or(text.chars().count());
+    let ins: Vec<char> = text.chars().filter(|c| *c != crate::emmet::CARET).collect();
+    replace(ch, s, pos, &ins);
+    let delta = ins.len() as isize - (pos - s) as isize;
+    Some((caret(s + caret_at, c.primary), delta, true))
+}
+
+/// Enter at the end of a Markdown list item starts the next item; on an empty item it ends the list.
+fn md_list_enter(ch: &mut Vec<char>, c: Cur, ls: usize) -> Option<(Cur, isize, bool)> {
+    let pos = c.lo();
+    let le = line_end(ch, pos);
+    if pos != le {
+        return None; // only when the caret is at the end of the line
+    }
+    let line: String = ch[ls..le].iter().collect();
+    let indent_len = line.len() - line.trim_start_matches([' ', '\t']).len();
+    let rest = &line[indent_len..];
+    // "- ", "* ", "+ ", "1. ", "1) ", optionally followed by a "[ ] " task box.
+    let (marker, next_marker) = if let Some(m) = ["- ", "* ", "+ "].iter().find(|m| rest.starts_with(**m)) {
+        ((*m).to_string(), (*m).to_string())
+    } else {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let after = &rest[digits.len()..];
+        if !digits.is_empty() && digits.len() < 9 && (after.starts_with(". ") || after.starts_with(") ")) {
+            let n: u64 = digits.parse().ok()?;
+            (format!("{digits}{}", &after[..2]), format!("{}{}", n + 1, &after[..2]))
+        } else {
+            return None;
+        }
+    };
+    let after_marker = &rest[marker.len()..];
+    let task = ["[ ] ", "[x] ", "[X] "].iter().find(|t| after_marker.starts_with(**t)).map(|_| "[ ] ").unwrap_or("");
+    let content = after_marker[if task.is_empty() { 0 } else { 4 }..].trim();
+    let indent: Vec<char> = ch[ls..ls + indent_len].to_vec();
+    if content.is_empty() {
+        // An empty item: remove the marker and leave a blank line.
+        let removed = le - ls;
+        replace(ch, ls, le, &[]);
+        return Some((caret(ls, c.primary), -(removed as isize), true));
+    }
+    let mut ins: Vec<char> = vec!['\n'];
+    ins.extend(&indent);
+    ins.extend(next_marker.chars());
+    ins.extend(task.chars());
+    replace(ch, pos, pos, &ins);
+    Some((caret(pos + ins.len(), c.primary), ins.len() as isize, true))
 }
 
 const VOID_TAGS: &[&str] = &[
@@ -331,6 +404,11 @@ fn edit_one(op: &Op, ch: &mut Vec<char>, c: Cur, cfg: &Cfg) -> (Cur, isize, bool
         }
         Op::Enter => {
             let ls = line_start(ch, lo);
+            if cfg.lang == Lang::Markdown && lo == hi && cfg.auto_indent {
+                if let Some(r) = md_list_enter(ch, c, ls) {
+                    return r;
+                }
+            }
             let mut ws_end = ls;
             while ws_end < lo && (ch[ws_end] == ' ' || ch[ws_end] == '\t') {
                 ws_end += 1;
@@ -368,6 +446,11 @@ fn edit_one(op: &Op, ch: &mut Vec<char>, c: Cur, cfg: &Cfg) -> (Cur, isize, bool
         Op::Tab { shift: false } => {
             let multi_line = ch[lo..hi].contains(&'\n');
             let unit = cfg.unit();
+            if !multi_line && lo == hi && cfg.lang == Lang::Html && cfg.html_emmet {
+                if let Some(r) = emmet_on_tab(ch, c, cfg) {
+                    return r;
+                }
+            }
             if !multi_line {
                 let ins: Vec<char> = if cfg.tab_spaces {
                     let col = lo - line_start(ch, lo);
@@ -596,6 +679,7 @@ mod tests {
             html_close_on_slash: true,
             html_self_close_void: false,
             html_indent_between: true,
+            html_emmet: true,
         }
     }
     fn html() -> Cfg {
@@ -638,6 +722,33 @@ mod tests {
         let (t, p) = run_html(Op::Text("/".into()), "<b>x<</b>", 5, html());
         assert_eq!(t, "<b>x</b>");
         assert_eq!(p, 8);
+    }
+
+    #[test]
+    fn tab_expands_emmet_in_html_only() {
+        let (t, p) = run_html(Op::Tab { shift: false }, "<body>\n  ul>li*2", 17, html());
+        assert_eq!(t, "<body>\n  <ul>\n      <li></li>\n      <li></li>\n  </ul>");
+        assert_eq!(p, "<body>\n  <ul>\n      <li>".chars().count());
+        // Ordinary words and other languages are left alone.
+        assert_eq!(run_html(Op::Tab { shift: false }, "hello", 5, html()).0, "hello   ");
+        assert_eq!(run_html(Op::Tab { shift: false }, "div", 3, cfg()).0, "div ");
+        assert_eq!(run_html(Op::Tab { shift: false }, "<a href=x.y", 11, html()).0, "<a href=x.y ");
+    }
+
+    #[test]
+    fn markdown_lists_continue_on_enter() {
+        let md = || Cfg { lang: Lang::Markdown, ..cfg() };
+        assert_eq!(run_html(Op::Enter, "- one", 5, md()).0, "- one\n- ");
+        assert_eq!(run_html(Op::Enter, "  * deep", 8, md()).0, "  * deep\n  * ");
+        assert_eq!(run_html(Op::Enter, "9. nine", 7, md()).0, "9. nine\n10. ");
+        assert_eq!(run_html(Op::Enter, "- [x] done", 10, md()).0, "- [x] done\n- [ ] ");
+        // An empty item ends the list.
+        let (t, p) = run_html(Op::Enter, "- one\n- ", 8, md());
+        assert_eq!((t.as_str(), p), ("- one\n", 6));
+        // Not at the end of the line, or not a list.
+        assert_eq!(run_html(Op::Enter, "- one", 3, md()).0, "- o\nne");
+        assert_eq!(run_html(Op::Enter, "text", 4, md()).0, "text\n");
+        assert_eq!(run_html(Op::Enter, "- one", 5, cfg()).0, "- one\n");
     }
 
     #[test]

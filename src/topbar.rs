@@ -37,6 +37,13 @@ pub const SC_WRAP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::ALT, Key:
 pub const SC_PREVIEW: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::M);
 pub const SC_LIVE_PREVIEW: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers { alt: true, command: true, ..Modifiers::NONE }, Key::M);
+pub const SC_GOTO_LINE: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::G);
+pub const SC_GOTO_SYMBOL: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::O);
+pub const SC_REOPEN_TAB: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::T);
+pub const SC_FORMAT: KeyboardShortcut = KeyboardShortcut::new(Modifiers { alt: true, shift: true, ..Modifiers::NONE }, Key::F);
+pub const SC_RUN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F5);
+pub const SC_STOP: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F5);
+pub const SC_TERMINAL: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::Backtick);
 pub const SC_CURSOR_UP: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::ArrowUp);
 pub const SC_CURSOR_DOWN: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::ArrowDown);
 pub const SC_FIND_NEXT: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F3);
@@ -64,6 +71,19 @@ pub enum Action {
     ToggleWordWrap,
     PreviewMarkdown,
     LivePreview,
+    ExportHtml,
+    OpenKeybindings,
+    GoToLineDialog,
+    GoToSymbol,
+    OpenRecent(usize),
+    Run,
+    StopRun,
+    NewTerminal,
+    ToggleTerminal,
+    ReopenClosedTab,
+    PinTab,
+    FormatDocument,
+    ToggleMinimap,
     ToggleAutosave,
     FontBigger,
     FontSmaller,
@@ -83,6 +103,7 @@ pub enum Action {
 pub enum Menu {
     File,
     Edit,
+    Run,
     Help,
 }
 
@@ -174,11 +195,24 @@ fn entries(menu: Menu, word_wrap: bool) -> Vec<Entry> {
                 Action::ToggleWordWrap,
             ),
             item("Markdown Preview", "visibility", Some(SC_PREVIEW), Action::PreviewMarkdown),
+            item("Export Markdown as HTML", "html", None, Action::ExportHtml),
             item("Split Live Preview", "vertical_split", Some(SC_LIVE_PREVIEW), Action::LivePreview),
+            Entry::Separator,
+            item("Go to Line…", "arrow_forward", Some(SC_GOTO_LINE), Action::GoToLineDialog),
+            item("Go to Symbol…", "data_object", Some(SC_GOTO_SYMBOL), Action::GoToSymbol),
+            item("Format Document", "format_align_left", Some(SC_FORMAT), Action::FormatDocument),
+            item("Reopen Closed Tab", "restore_page", Some(SC_REOPEN_TAB), Action::ReopenClosedTab),
+            item("Pin / Unpin Tab", "push_pin", None, Action::PinTab),
             Entry::Separator,
             item("Find…", "search", Some(SC_FIND), Action::Find),
             item("Replace…", "find_replace", Some(SC_REPLACE), Action::Replace),
             item("Find in Files", "manage_search", Some(SC_FIND_FILES), Action::FindInFiles),
+        ],
+        Menu::Run => vec![
+            item("Run", "play_arrow", Some(SC_RUN), Action::Run),
+            item("Stop", "stop", Some(SC_STOP), Action::StopRun),
+            Entry::Separator,
+            item("New Terminal", "terminal", Some(SC_TERMINAL), Action::ToggleTerminal),
         ],
         Menu::Help => vec![
             item("Command Palette…", "terminal", Some(SC_PALETTE), Action::Palette),
@@ -220,6 +254,7 @@ pub fn show(
         for (menu, label) in [
             (Menu::File, "File"),
             (Menu::Edit, "Edit"),
+            (Menu::Run, "Run"),
             (Menu::Help, "Help"),
         ] {
             let resp = ui.add(MaterialButton::text(label));
@@ -334,4 +369,54 @@ pub fn frame(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::new()
         .fill(theme::color(ctx, ColorRole::SurfaceContainer))
         .inner_margin(Margin::symmetric(10, 6))
+}
+
+/// Parses "Ctrl+Shift+K", "F5", "Alt+Z", "Cmd+,"... Case-insensitive.
+pub fn parse_shortcut(text: &str) -> Option<KeyboardShortcut> {
+    let mut mods = Modifiers::NONE;
+    let mut key = None;
+    for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.to_lowercase().as_str() {
+            "ctrl" | "control" | "cmd" | "command" | "mod" => mods.command = true,
+            "shift" => mods.shift = true,
+            "alt" | "option" | "opt" => mods.alt = true,
+            other => {
+                let name = match other {
+                    "up" => "ArrowUp",
+                    "down" => "ArrowDown",
+                    "left" => "ArrowLeft",
+                    "right" => "ArrowRight",
+                    "esc" => "Escape",
+                    "del" => "Delete",
+                    "ins" => "Insert",
+                    "`" | "backtick" => "Backtick",
+                    "," => "Comma",
+                    "." => "Period",
+                    "/" => "Slash",
+                    "-" => "Minus",
+                    "=" => "Equals",
+                    ";" => "Semicolon",
+                    _ => part,
+                };
+                key = Key::from_name(name).or_else(|| Key::from_name(&name.to_uppercase()));
+                key?;
+            }
+        }
+    }
+    key.map(|k| KeyboardShortcut::new(mods, k))
+}
+
+#[cfg(test)]
+mod keybinding_tests {
+    use super::*;
+
+    #[test]
+    fn parses_common_forms() {
+        assert_eq!(parse_shortcut("F5"), Some(KeyboardShortcut::new(Modifiers::NONE, Key::F5)));
+        assert_eq!(parse_shortcut("ctrl+shift+k"), Some(KeyboardShortcut::new(CMD_SHIFT, Key::K)));
+        assert_eq!(parse_shortcut("Ctrl + Alt + Up").map(|s| (s.modifiers.command, s.modifiers.alt, s.logical_key)), Some((true, true, Key::ArrowUp)));
+        assert_eq!(parse_shortcut("Ctrl+`"), Some(KeyboardShortcut::new(CMD, Key::Backtick)));
+        assert!(parse_shortcut("Ctrl+Banana").is_none());
+        assert!(parse_shortcut("Ctrl+").is_none());
+    }
 }

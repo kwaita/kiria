@@ -39,6 +39,7 @@ pub struct AudioPlayer {
     rx: Option<Receiver<(Vec<f32>, Option<Duration>)>>,
     pub volume: f32,
     loaded: bool,
+    started: bool,
 }
 
 impl AudioPlayer {
@@ -58,6 +59,7 @@ impl AudioPlayer {
             rx: Some(rx),
             volume,
             loaded: false,
+            started: false,
         };
         me.open_device();
         me
@@ -117,7 +119,13 @@ impl AudioPlayer {
         self.sink.as_ref().map(|s| s.get_pos()).unwrap_or_default()
     }
 
+    /// The track played to its end (not merely paused).
+    pub fn finished(&self) -> bool {
+        self.started && self.sink.as_ref().is_some_and(|s| s.empty())
+    }
+
     pub fn toggle(&mut self) {
+        self.started = true;
         let Some(sink) = &self.sink else { return };
         if sink.empty() {
             // Finished: start over.
@@ -301,13 +309,43 @@ fn human(bytes: u64) -> String {
     }
 }
 
+/// The audio files in the same folder, sorted by name.
+fn audio_siblings(path: &Path) -> Vec<PathBuf> {
+    let Some(dir) = path.parent() else { return Vec::new() };
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|r| r.flatten().map(|e| e.path()).filter(|p| kind_of(p) == Some(MediaKind::Audio)).collect())
+        .unwrap_or_default();
+    v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    v
+}
+
+fn neighbour(path: &Path, step: i32) -> Option<PathBuf> {
+    let all = audio_siblings(path);
+    let i = all.iter().position(|p| p == path)? as i32;
+    let j = i + step;
+    (0..all.len() as i32).contains(&j).then(|| all[j as usize].clone())
+}
+
+impl Media {
+    /// Loads another audio file into this tab (previous / next track).
+    fn switch_to(&mut self, path: &Path, volume: f32) {
+        let mut next = Media::new(self.id, path, volume, true);
+        std::mem::swap(self, &mut next);
+        next.stop();
+    }
+}
+
 pub fn show(ui: &mut egui::Ui, m: &mut Media, volume: &mut f32) {
     let ctx = ui.ctx().clone();
     let c = |r| theme::color(&ctx, r);
     ui.painter().rect_filled(ui.available_rect_before_wrap(), 0.0, c(ColorRole::SurfaceContainerLowest));
     match m.kind {
         MediaKind::Image => show_image(ui, m),
-        MediaKind::Audio => show_audio(ui, m, volume),
+        MediaKind::Audio => {
+            if let Some(next) = show_audio(ui, m, volume) {
+                m.switch_to(&next, *volume);
+            }
+        }
     }
 }
 
@@ -402,7 +440,7 @@ fn show_image(ui: &mut egui::Ui, m: &mut Media) {
     let uri = file_uri(&m.path);
     egui::ScrollArea::both().id_salt(("kiria_img", m.id)).auto_shrink([false, false]).show(ui, |ui| {
         let avail = vec2(ui.available_width().min(ui.clip_rect().width()), ui.available_height().min(ui.clip_rect().height()));
-        let (outer, _) = ui.allocate_exact_size(vec2(size.x.max(avail.x), size.y.max(avail.y)), Sense::hover());
+        let (outer, _) = ui.allocate_exact_size(vec2(size.x.max(avail.x), size.y.max(avail.y)), Sense::drag());
         let rect = Rect::from_center_size(outer.center(), size);
         // Checkerboard so transparent areas are visible.
         let visible = rect.intersect(ui.clip_rect());
@@ -439,12 +477,15 @@ fn show_image(ui: &mut egui::Ui, m: &mut Media) {
     });
 }
 
-fn show_audio(ui: &mut egui::Ui, m: &mut Media, volume: &mut f32) {
+fn show_audio(ui: &mut egui::Ui, m: &mut Media, volume: &mut f32) -> Option<PathBuf> {
     let ctx = ui.ctx().clone();
     let c = |r| theme::color(&ctx, r);
     let name = m.name();
+    let prev = neighbour(&m.path, -1);
+    let next = neighbour(&m.path, 1);
+    let mut go: Option<PathBuf> = None;
     let meta = format!("{}  ·  {}", m.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default(), human(m.bytes));
-    let Some(a) = &mut m.audio else { return };
+    let Some(a) = &mut m.audio else { return None };
     a.poll();
     if a.is_playing() || a.analysing() {
         ctx.request_repaint_after(Duration::from_millis(60));
@@ -495,8 +536,11 @@ fn show_audio(ui: &mut egui::Ui, m: &mut Media, volume: &mut f32) {
     let mut new_volume = None;
     ui.vertical_centered(|ui| {
         ui.horizontal(|ui| {
-            ui.add_space(((ui.available_width() - 330.0) / 2.0).max(0.0));
+            ui.add_space(((ui.available_width() - 420.0) / 2.0).max(0.0));
             let icon = if a.is_playing() { "pause" } else { "play_arrow" };
+            if prev.is_some() && toolbar_button(ui, "skip_previous", "Previous track") {
+                go = prev.clone();
+            }
             if toolbar_button(ui, "replay_10", "Back 10 seconds") {
                 a.seek(pos.saturating_sub(Duration::from_secs(10)));
             }
@@ -505,6 +549,9 @@ fn show_audio(ui: &mut egui::Ui, m: &mut Media, volume: &mut f32) {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, material_symbol_text(icon), FontId::proportional(30.0), c(ColorRole::OnPrimary));
             if rr.on_hover_text("Play / pause").clicked() {
                 a.toggle();
+            }
+            if next.is_some() && toolbar_button(ui, "skip_next", "Next track") {
+                go = next.clone();
             }
             ui.label(RichText::new(format!("{} / {}", clock(pos), if dur.is_zero() { "--:--".into() } else { clock(dur) })).monospace().size(13.0));
             ui.add_space(10.0);
@@ -519,8 +566,15 @@ fn show_audio(ui: &mut egui::Ui, m: &mut Media, volume: &mut f32) {
         *volume = v;
         a.set_volume(v);
     }
+    if a.finished() && go.is_none() {
+        go = next.clone(); // play on through the folder
+        if go.is_none() {
+            a.stop();
+        }
+    }
     if let Some(e) = &a.error {
         ui.add_space(14.0);
         ui.vertical_centered(|ui| ui.label(RichText::new(e).color(Color32::from_rgb(0xE5, 0x39, 0x35))));
     }
+    go
 }

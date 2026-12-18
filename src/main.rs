@@ -3,21 +3,29 @@
 
 mod app;
 mod diff;
+mod diffview;
 mod diagnostics;
 mod docs;
 mod editing;
+mod emmet;
 mod editor;
 mod explorer;
 mod find;
+mod format;
 mod git;
 mod gitview;
 mod highlight;
 mod layout;
 mod md;
+mod mdutil;
 mod media;
 mod palette;
+mod panel;
+mod run;
 mod search;
 mod storage;
+mod symbols;
+mod terminal;
 mod theme;
 mod topbar;
 

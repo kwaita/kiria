@@ -23,6 +23,11 @@ pub enum Lang {
     Js,
     Json,
     Markdown,
+    Rust,
+    Sql,
+    Shell,
+    Yaml,
+    Toml,
 }
 
 impl Lang {
@@ -38,6 +43,11 @@ impl Lang {
             "js" | "mjs" | "cjs" | "jsx" => Lang::Js,
             "json" | "jsonc" | "webmanifest" => Lang::Json,
             "md" | "markdown" | "mdown" | "mkd" | "mdx" => Lang::Markdown,
+            "rs" => Lang::Rust,
+            "sql" => Lang::Sql,
+            "sh" | "bash" | "zsh" | "ksh" | "env" => Lang::Shell,
+            "yml" | "yaml" => Lang::Yaml,
+            "toml" => Lang::Toml,
             _ => Lang::None,
         }
     }
@@ -51,6 +61,11 @@ impl Lang {
             "js" | "javascript" | "jsx" | "mjs" | "ts" | "typescript" | "tsx" => Lang::Js,
             "json" | "jsonc" => Lang::Json,
             "md" | "markdown" => Lang::Markdown,
+            "rust" | "rs" => Lang::Rust,
+            "sql" => Lang::Sql,
+            "sh" | "bash" | "shell" | "zsh" | "console" => Lang::Shell,
+            "yaml" | "yml" => Lang::Yaml,
+            "toml" => Lang::Toml,
             _ => Lang::None,
         }
     }
@@ -64,6 +79,11 @@ impl Lang {
             Lang::Js => "JavaScript",
             Lang::Json => "JSON",
             Lang::Markdown => "Markdown",
+            Lang::Rust => "Rust",
+            Lang::Sql => "SQL",
+            Lang::Shell => "Shell",
+            Lang::Yaml => "YAML",
+            Lang::Toml => "TOML",
         }
     }
 }
@@ -113,6 +133,11 @@ fn lex_into(lang: Lang, text: &str, base: usize, out: &mut Vec<Span>) {
         Lang::Js => lex_js(text, base, out),
         Lang::Json => lex_json(text, base, out),
         Lang::Markdown => lex_markdown(text, base, out),
+        Lang::Rust => lex_generic(text, base, out, &RUST),
+        Lang::Sql => lex_generic(text, base, out, &SQL),
+        Lang::Shell => lex_generic(text, base, out, &SHELL),
+        Lang::Yaml => lex_yaml(text, base, out),
+        Lang::Toml => lex_toml(text, base, out),
     }
 }
 
@@ -722,6 +747,368 @@ fn lex_html(s: &str, base: usize, out: &mut Vec<Span>) {
     }
 }
 
+// ------------------------------------------------ Rust, SQL, shell, YAML, TOML
+
+struct Generic {
+    line_comments: &'static [&'static str],
+    block: Option<(&'static str, &'static str)>,
+    keywords: &'static [&'static str],
+    constants: &'static [&'static str],
+    /// Keywords match regardless of case (SQL).
+    ci: bool,
+    rust: bool,
+    shell: bool,
+}
+
+const RUST: Generic = Generic {
+    line_comments: &["//"],
+    block: Some(("/*", "*/")),
+    keywords: &[
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "fn", "for",
+        "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self",
+        "static", "struct", "super", "trait", "type", "unsafe", "use", "where", "while", "union",
+    ],
+    constants: &["true", "false", "None", "Some", "Ok", "Err"],
+    ci: false,
+    rust: true,
+    shell: false,
+};
+
+const SQL: Generic = Generic {
+    line_comments: &["--"],
+    block: Some(("/*", "*/")),
+    keywords: &[
+        "select", "from", "where", "insert", "into", "values", "update", "set", "delete", "create", "table", "drop",
+        "alter", "add", "column", "index", "view", "join", "inner", "left", "right", "outer", "full", "cross", "on",
+        "group", "by", "order", "having", "limit", "offset", "union", "all", "distinct", "as", "and", "or", "not",
+        "in", "is", "like", "between", "exists", "case", "when", "then", "else", "end", "primary", "key", "foreign",
+        "references", "unique", "default", "check", "constraint", "begin", "commit", "rollback", "transaction",
+        "with", "asc", "desc", "if", "returning", "using", "truncate", "database", "schema", "grant", "revoke",
+    ],
+    constants: &["null", "true", "false"],
+    ci: true,
+    rust: false,
+    shell: false,
+};
+
+const SHELL: Generic = Generic {
+    line_comments: &["#"],
+    block: None,
+    keywords: &[
+        "if", "then", "else", "elif", "fi", "for", "while", "until", "do", "done", "case", "esac", "in", "function",
+        "select", "return", "exit", "break", "continue", "local", "export", "readonly", "declare", "source", "alias",
+        "unset", "shift", "trap", "set", "echo", "cd", "test",
+    ],
+    constants: &["true", "false"],
+    ci: false,
+    rust: false,
+    shell: true,
+};
+
+fn lex_generic(s: &str, base: usize, out: &mut Vec<Span>, g: &Generic) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut prev_word = String::new();
+    while i < b.len() {
+        let c = b[i];
+        // Comments.
+        if g.line_comments.iter().any(|lc| b[i..].starts_with(lc.as_bytes()))
+            && !(g.shell && i > 0 && (matches!(b[i - 1], b'$' | b'#' | b'{') || is_ident(b[i - 1])))
+        {
+            let e = line_end(b, i);
+            push(out, base, i, e, Kind::Comment);
+            i = e;
+            continue;
+        }
+        if let Some((open, close)) = g.block {
+            if b[i..].starts_with(open.as_bytes()) {
+                let e = find_bytes(b, close.as_bytes(), i + open.len()).map(|x| x + close.len()).unwrap_or(b.len());
+                push(out, base, i, e, Kind::Comment);
+                i = e;
+                continue;
+            }
+        }
+        match c {
+            b'"' => {
+                let e = string_end(b, i, true);
+                push(out, base, i, e, Kind::String);
+                i = e;
+                prev_word.clear();
+            }
+            b'\'' => {
+                if g.rust {
+                    // 'a lifetime, or 'x' / '\n' character literal.
+                    let is_char = (b.get(i + 2) == Some(&b'\'') && b.get(i + 1) != Some(&b'\\')) || b.get(i + 1) == Some(&b'\\');
+                    if is_char {
+                        let e = string_end(b, i, false);
+                        push(out, base, i, e, Kind::String);
+                        i = e;
+                    } else {
+                        let mut j = i + 1;
+                        while j < b.len() && is_ident(b[j]) {
+                            j += 1;
+                        }
+                        push(out, base, i, j.max(i + 1), Kind::Attr);
+                        i = j.max(i + 1);
+                    }
+                } else {
+                    let e = string_end(b, i, g.shell || g.ci);
+                    push(out, base, i, e, Kind::String);
+                    i = e;
+                }
+                prev_word.clear();
+            }
+            b'`' if g.shell => {
+                let e = string_end(b, i, true);
+                push(out, base, i, e, Kind::String);
+                i = e;
+            }
+            b'#' if g.rust && b.get(i + 1).is_some_and(|x| *x == b'[' || *x == b'!') => {
+                let e = find_bytes(b, b"]", i).map(|x| x + 1).unwrap_or_else(|| line_end(b, i));
+                push(out, base, i, e, Kind::Attr);
+                i = e;
+            }
+            b'$' if g.shell => {
+                let mut j = i + 1;
+                if j < b.len() && b[j] == b'{' {
+                    while j < b.len() && b[j] != b'}' {
+                        j += 1;
+                    }
+                    j = (j + 1).min(b.len());
+                } else if j < b.len() && matches!(b[j], b'?' | b'@' | b'*' | b'#' | b'!' | b'$' | b'0'..=b'9') {
+                    j += 1;
+                } else {
+                    while j < b.len() && is_ident(b[j]) {
+                        j += 1;
+                    }
+                }
+                push(out, base, i, j, Kind::Constant);
+                i = j;
+            }
+            b'0'..=b'9' => {
+                let e = number_end(b, i);
+                push(out, base, i, e, Kind::Number);
+                i = e;
+                prev_word.clear();
+            }
+            c if is_ident_start(c) => {
+                let mut j = i + 1;
+                while j < b.len() && is_ident(b[j]) {
+                    j += 1;
+                }
+                let word = &s[i..j];
+                let lw = if g.ci { word.to_lowercase() } else { word.to_string() };
+                let next = skip_ws(b, j);
+                let kind = if g.keywords.contains(&lw.as_str()) {
+                    Kind::Keyword
+                } else if g.constants.contains(&lw.as_str()) {
+                    Kind::Constant
+                } else if g.rust && prev_word == "fn" {
+                    Kind::Function
+                } else if g.rust && matches!(prev_word.as_str(), "struct" | "enum" | "trait" | "type" | "impl" | "mod") {
+                    Kind::Type
+                } else if g.rust && b.get(j) == Some(&b'!') {
+                    Kind::Function
+                } else if next < b.len() && b[next] == b'(' && !g.shell {
+                    Kind::Function
+                } else if word.as_bytes()[0].is_ascii_uppercase() && word.len() > 1 && !g.ci && !g.shell {
+                    Kind::Type
+                } else {
+                    Kind::Plain
+                };
+                if kind != Kind::Plain {
+                    push(out, base, i, j, kind);
+                }
+                prev_word = word.to_string();
+                i = j;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn lex_yaml(s: &str, base: usize, out: &mut Vec<Span>) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let le = line_end(b, i);
+        let line = &s[i..le];
+        let ind = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let t = &line[ind..];
+        if t.starts_with("---") || t.starts_with("...") {
+            push(out, base, i + ind, i + ind + 3, Kind::Punct);
+        } else if t.starts_with('#') {
+            push(out, base, i + ind, le, Kind::Comment);
+        } else {
+            let mut p = i + ind;
+            while s[p..le].starts_with("- ") {
+                push(out, base, p, p + 1, Kind::Punct);
+                p += 2;
+                while p < le && b[p] == b' ' {
+                    p += 1;
+                }
+            }
+            let rest = &s[p..le];
+            let key_end = if rest.starts_with('"') || rest.starts_with('\'') {
+                let e = string_end(b, p, false);
+                (e <= le && s[e..le].starts_with(':')).then_some(e)
+            } else {
+                rest.find(": ")
+                    .or_else(|| rest.ends_with(':').then(|| rest.len() - 1))
+                    .filter(|k| !rest[..*k].contains(['#', '{', '[', ',']))
+                    .map(|k| p + k)
+            };
+            let mut v = p;
+            if let Some(ke) = key_end {
+                push(out, base, p, ke, Kind::Attr);
+                push(out, base, ke, ke + 1, Kind::Punct);
+                v = ke + 1;
+            }
+            yaml_value(s, b, v, le, base, out);
+        }
+        i = le + 1;
+    }
+}
+
+fn yaml_value(s: &str, b: &[u8], mut p: usize, le: usize, base: usize, out: &mut Vec<Span>) {
+    while p < le {
+        match b[p] {
+            b' ' | b'\t' => p += 1,
+            b',' | b'[' | b']' | b'{' | b'}' => {
+                push(out, base, p, p + 1, Kind::Punct);
+                p += 1;
+            }
+            b'#' if p == 0 || b[p - 1] == b' ' => {
+                push(out, base, p, le, Kind::Comment);
+                return;
+            }
+            b'"' | b'\'' => {
+                let e = string_end(b, p, false).min(le);
+                push(out, base, p, e, Kind::String);
+                p = e;
+            }
+            b'&' | b'*' | b'!' => {
+                let mut e = p + 1;
+                while e < le && !b[e].is_ascii_whitespace() {
+                    e += 1;
+                }
+                push(out, base, p, e, Kind::Type);
+                p = e;
+            }
+            b'|' | b'>' if s[p..le].trim().len() <= 2 => {
+                push(out, base, p, le, Kind::Punct);
+                return;
+            }
+            _ => {
+                let mut e = p;
+                while e < le && !matches!(b[e], b',' | b']' | b'}') && !(b[e] == b'#' && e > 0 && b[e - 1] == b' ') {
+                    e += 1;
+                }
+                let word = s[p..e].trim_end();
+                let kind = match word {
+                    "true" | "false" | "null" | "~" | "True" | "False" | "yes" | "no" => Some(Kind::Constant),
+                    w if w.parse::<f64>().is_ok() => Some(Kind::Number),
+                    _ => None,
+                };
+                if let Some(k) = kind {
+                    push(out, base, p, p + word.len(), k);
+                }
+                p = e.max(p + 1);
+            }
+        }
+    }
+}
+
+fn lex_toml(s: &str, base: usize, out: &mut Vec<Span>) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut in_multi: Option<&str> = None;
+    while i < b.len() {
+        let le = line_end(b, i);
+        let line = &s[i..le];
+        if let Some(q) = in_multi {
+            match line.find(q) {
+                Some(k) => {
+                    push(out, base, i, i + k + 3, Kind::String);
+                    in_multi = None;
+                }
+                None => push(out, base, i, le, Kind::String),
+            }
+            i = le + 1;
+            continue;
+        }
+        let ind = line.len() - line.trim_start().len();
+        let t = &line[ind..];
+        let p = i + ind;
+        if t.starts_with('#') {
+            push(out, base, p, le, Kind::Comment);
+        } else if t.starts_with('[') {
+            let end = t.find(']').map(|k| k + 1 + usize::from(t.starts_with("[["))).unwrap_or(t.len());
+            push(out, base, p, p + end.min(t.len()), Kind::Type);
+        } else if let Some(eq) = t.find('=') {
+            push(out, base, p, p + t[..eq].trim_end().len(), Kind::Attr);
+            push(out, base, p + eq, p + eq + 1, Kind::Punct);
+            let mut v = p + eq + 1;
+            while v < le && b[v] == b' ' {
+                v += 1;
+            }
+            let rest = &s[v..le];
+            if rest.starts_with("\"\"\"") || rest.starts_with("'''") {
+                let q = &rest[..3];
+                match rest[3..].find(q) {
+                    Some(k) => push(out, base, v, v + 3 + k + 3, Kind::String),
+                    None => {
+                        push(out, base, v, le, Kind::String);
+                        in_multi = Some(if q == "\"\"\"" { "\"\"\"" } else { "'''" });
+                    }
+                }
+            } else {
+                toml_value(s, b, v, le, base, out);
+            }
+        }
+        i = le + 1;
+    }
+}
+
+fn toml_value(s: &str, b: &[u8], mut p: usize, le: usize, base: usize, out: &mut Vec<Span>) {
+    while p < le {
+        match b[p] {
+            b'#' => {
+                push(out, base, p, le, Kind::Comment);
+                return;
+            }
+            b'"' | b'\'' => {
+                let e = string_end(b, p, false).min(le);
+                push(out, base, p, e, Kind::String);
+                p = e;
+            }
+            b'[' | b']' | b'{' | b'}' | b',' | b'=' => {
+                push(out, base, p, p + 1, Kind::Punct);
+                p += 1;
+            }
+            c if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'+' | b'.' | b':') => {
+                let mut e = p;
+                while e < le && (b[e].is_ascii_alphanumeric() || matches!(b[e], b'-' | b'+' | b'.' | b':' | b'_')) {
+                    e += 1;
+                }
+                let w = &s[p..e];
+                let k = if matches!(w, "true" | "false") {
+                    Kind::Constant
+                } else if w.as_bytes()[0].is_ascii_digit() || matches!(w.as_bytes()[0], b'-' | b'+') {
+                    Kind::Number
+                } else {
+                    Kind::Plain
+                };
+                if k != Kind::Plain {
+                    push(out, base, p, e, k);
+                }
+                p = e;
+            }
+            _ => p += 1,
+        }
+    }
+}
+
 // ------------------------------------------------------------------ Markdown
 
 fn md_gap(out: &mut Vec<Span>, base: usize, from: usize, to: usize, ctx: Kind) {
@@ -1306,6 +1693,58 @@ mod md_tests {
         for t in ["", "*", "**a", "[", "[a](", "```", "`a", "_a_b_", "<", "<a", "~~", "![x](y", "---\nk: v", "|a|\n|-|\n"] {
             let sp = tokenize(Lang::Markdown, t);
             assert!(sp.iter().all(|s| s.end <= t.len() && t.is_char_boundary(s.start) && t.is_char_boundary(s.end)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod more_lang_tests {
+    use super::*;
+
+    fn has(lang: Lang, text: &str, piece: &str, kind: Kind) -> bool {
+        tokenize(lang, text).iter().any(|s| &text[s.start..s.end] == piece && s.kind == kind)
+    }
+
+    #[test]
+    fn rust() {
+        let t = "#[derive(Debug)]\nfn main<'a>(x: &'a str) { let c = 'x'; println!(\"hi\"); } // done\nstruct Point;\n";
+        assert!(has(Lang::Rust, t, "#[derive(Debug)]", Kind::Attr));
+        assert!(has(Lang::Rust, t, "fn", Kind::Keyword));
+        assert!(has(Lang::Rust, t, "main", Kind::Function));
+        assert!(has(Lang::Rust, t, "'a", Kind::Attr));
+        assert!(has(Lang::Rust, t, "'x'", Kind::String));
+        assert!(has(Lang::Rust, t, "println", Kind::Function));
+        assert!(has(Lang::Rust, t, "Point", Kind::Type));
+        assert!(has(Lang::Rust, t, "// done", Kind::Comment));
+    }
+
+    #[test]
+    fn sql_shell_yaml_toml() {
+        assert!(has(Lang::Sql, "SELECT name FROM t -- x\nWHERE a = 'q';", "SELECT", Kind::Keyword));
+        assert!(has(Lang::Sql, "select 1 -- c", "-- c", Kind::Comment));
+        assert!(has(Lang::Shell, "if [ -n \"$HOME\" ]; then echo $USER; fi # c", "$USER", Kind::Constant));
+        let y = "name: kiria\nitems:\n  - a: 1\n  - true\n# note\nurl: \"http://x\"\n";
+        assert!(has(Lang::Yaml, y, "name", Kind::Attr));
+        assert!(has(Lang::Yaml, y, "1", Kind::Number));
+        assert!(has(Lang::Yaml, y, "true", Kind::Constant));
+        assert!(has(Lang::Yaml, y, "# note", Kind::Comment));
+        assert!(has(Lang::Yaml, y, "\"http://x\"", Kind::String));
+        let t = "[package]\nname = \"k\"\nversion = 3 # c\nok = true\n";
+        assert!(has(Lang::Toml, t, "[package]", Kind::Type));
+        assert!(has(Lang::Toml, t, "name", Kind::Attr));
+        assert!(has(Lang::Toml, t, "\"k\"", Kind::String));
+        assert!(has(Lang::Toml, t, "3", Kind::Number));
+        assert!(has(Lang::Toml, t, "true", Kind::Constant));
+    }
+
+    #[test]
+    fn spans_are_ordered_and_in_bounds_for_odd_input() {
+        for lang in [Lang::Rust, Lang::Sql, Lang::Shell, Lang::Yaml, Lang::Toml] {
+            for t in ["", "'", "\"", "/*", "#[", "$", "${", "- ", "key:", "[a", "a = \"\"\"x", "é = 'ü' // ö\n", "---\n- &a x\n- *a\n"] {
+                let sp = tokenize(lang, t);
+                assert!(sp.windows(2).all(|w| w[0].end <= w[1].start), "{lang:?} {t:?} overlaps");
+                assert!(sp.iter().all(|s| s.end <= t.len() && t.is_char_boundary(s.start) && t.is_char_boundary(s.end)), "{lang:?} {t:?}");
+            }
         }
     }
 }

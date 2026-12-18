@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, vec2, Align, Align2, Color32, FontId, Id, Key, Layout, Margin, Order,
-    PointerButton, Pos2, Rect, RichText, Sense, UiBuilder,
+    Pos2, Rect, RichText, Sense, UiBuilder,
 };
 use egui_material3::{
     dialog::DialogCloseReason,
     icon_button_standard,
     material_symbol::material_symbol_text,
     menu::{menu_item, MaterialMenu},
-    ColorRole, MaterialButton, MaterialDialog, MaterialTreeView,
+    ColorRole, MaterialButton, MaterialDialog,
 };
 
 use crate::docs::{Doc, Jump};
@@ -22,10 +22,17 @@ use crate::editing;
 use crate::layout::{self, Node, PaneId, Tab, Zone};
 use crate::md;
 use crate::editor::{self, EditCommand};
-use crate::explorer::{id_of, Explorer};
+use crate::explorer::Explorer;
 use crate::find::FindState;
 use crate::git;
+use crate::diffview::{self, DiffAct, DiffView};
 use crate::media::{self, Media};
+use crate::panel::Panel;
+use crate::run::{self, Plan};
+use crate::format;
+use crate::mdutil;
+use crate::symbols;
+use crate::terminal::{TermAct, Terminal};
 use crate::gitview::{self, GitAct, GitState, OpDone, Touched};
 use crate::palette::{self, PaletteState};
 use crate::search::{SearchState, Target};
@@ -51,6 +58,7 @@ enum PromptKind {
     NewFile,
     NewFolder,
     Rename,
+    NewBranch,
 }
 
 struct Prompt {
@@ -108,15 +116,6 @@ enum TreeAct {
     Refresh,
 }
 
-fn visible_paths(items: &[egui_material3::TreeViewItem], state: &egui_material3::TreeViewState, out: &mut Vec<String>) {
-    for item in items {
-        out.push(item.id.clone());
-        if item.has_children() && state.is_expanded(&item.id) {
-            visible_paths(&item.children, state, out);
-        }
-    }
-}
-
 fn valid_name(name: &str) -> Result<(), String> {
     let n = name.trim();
     if n.is_empty() {
@@ -160,6 +159,19 @@ pub struct App {
     side_tab: SideTab,
     git: GitState,
     media: Vec<Media>,
+    panels: Vec<Panel>,
+    /// Documents whose tab is pinned (kept in front, not closable by accident).
+    pinned: std::collections::HashSet<u64>,
+    /// Shortcut overrides from keybindings.json (action name -> shortcut).
+    keymap: HashMap<String, egui::KeyboardShortcut>,
+    /// Paths of documents closed this session (for Reopen Closed Tab).
+    closed_tabs: Vec<PathBuf>,
+    /// The terminal F5 runs things in.
+    run_terminal: Option<u64>,
+    /// Files to open once the panes have drawn (opening edits the layout).
+    pending_open: Vec<PathBuf>,
+    /// The status bar's branch chip, when its menu is open.
+    branch_menu: Option<Rect>,
     /// Tabs to close once the panes have finished drawing. Closing one while the
     /// layout tree is borrowed out for rendering would be overwritten.
     pending_close: Vec<Tab>,
@@ -213,6 +225,13 @@ impl App {
             side_tab: SideTab::Explorer,
             git: GitState::new(),
             media: Vec::new(),
+            panels: Vec::new(),
+            pinned: Default::default(),
+            keymap: load_keymap(),
+            closed_tabs: Vec::new(),
+            run_terminal: None,
+            pending_open: Vec::new(),
+            branch_menu: None,
             pending_close: Vec::new(),
             last_reveal: None,
             sync: HashMap::new(),
@@ -256,7 +275,7 @@ impl App {
         if let Some(root) = s.root.as_deref().map(PathBuf::from).filter(|p| p.is_dir()) {
             self.explorer.open_folder(&root);
             for id in &s.expanded {
-                self.explorer.state.set_expanded(id, true);
+                self.explorer.set_expanded(Path::new(id), true);
             }
         }
         let mut opened = Vec::new();
@@ -360,11 +379,8 @@ impl App {
             expanded: {
                 let mut v: Vec<String> = self
                     .explorer
-                    .state
-                    .expanded
-                    .iter()
-                    .filter(|(_, on)| **on)
-                    .map(|(k, _)| k.clone())
+                    .expanded_paths()
+                    .map(|p| p.to_string_lossy().into_owned())
                     .collect();
                 v.sort();
                 v
@@ -385,6 +401,9 @@ impl App {
         let json = self.build_session().to_json();
         if json != self.last_session_json {
             Session::save_json(&json);
+            if let Some(root) = &self.explorer.root {
+                Session::save_json_for(&root.to_string_lossy(), &json);
+            }
             self.last_session_json = json;
         }
     }
@@ -548,6 +567,36 @@ impl App {
         id
     }
 
+    /// Pins or unpins a document tab; pinned tabs sit at the front of their pane.
+    fn toggle_pin(&mut self, id: u64) {
+        if !self.pinned.remove(&id) {
+            self.pinned.insert(id);
+        }
+        let pinned = self.pinned.clone();
+        for p in &mut self.panes.panes {
+            // Stable sort: pinned first, everything else keeps its order.
+            let active = p.tabs.get(p.active).copied();
+            p.tabs.sort_by_key(|t| !matches!(t, Tab::Doc(d) if pinned.contains(d)));
+            if let Some(a) = active {
+                p.active = p.tabs.iter().position(|t| *t == a).unwrap_or(0);
+            }
+        }
+    }
+
+    fn close_panel(&mut self, id: u64) {
+        self.panels.retain(|p| p.id() != id);
+        self.panes.remove_tab(Tab::Panel(id));
+        self.sync_active();
+    }
+
+    /// Shows a panel as a tab in the focused pane (or where it already is).
+    fn show_panel(&mut self, id: u64) {
+        let pane = self.panes.find_tab(Tab::Panel(id)).map(|(p, _)| p).unwrap_or(self.panes.focused);
+        self.panes.show_in(pane, Tab::Panel(id));
+        self.panes.focused = pane;
+        self.sync_active();
+    }
+
     fn show_media_tab(&mut self, id: u64) {
         let pane = self.panes.find_tab(Tab::Media(id)).map(|(p, _)| p).unwrap_or(self.panes.focused);
         self.panes.show_in(pane, Tab::Media(id));
@@ -643,6 +692,9 @@ impl App {
         match result {
             Ok(()) => {
                 self.git.poke();
+                if path == storage::keybindings_path() {
+                    self.keymap = load_keymap();
+                }
                 let name = self.docs[index].name();
                 self.say(format!("Saved {name}"));
                 true
@@ -695,11 +747,49 @@ impl App {
         }
     }
 
+    /// Opens `dir` in the explorer and remembers it in the recent list.
+    fn open_folder(&mut self, dir: &Path) {
+        // Leave the current folder's tabs as they are for next time, then bring
+        // back what this folder looked like when it was last open.
+        self.persist(true);
+        if self.explorer.root.as_deref() != Some(dir) {
+            for i in (0..self.docs.len()).rev() {
+                if !self.docs[i].dirty {
+                    self.close_doc(i);
+                }
+            }
+            for id in self.media.iter().map(|m| m.id).collect::<Vec<_>>() {
+                self.close_media(id);
+            }
+            for id in self.panels.iter().map(|p| p.id()).collect::<Vec<_>>() {
+                self.close_panel(id);
+            }
+        }
+        self.explorer.open_folder(dir);
+        let saved = Session::load_for(&dir.to_string_lossy());
+        if let Some(sess) = saved.filter(|_| self.docs.iter().all(|d| !d.dirty)) {
+            self.restore_session(&sess);
+        }
+        let active = self.active_path();
+        self.explorer.reveal(active.as_deref());
+        self.search = SearchState::default();
+        let s = dir.to_string_lossy().into_owned();
+        self.settings.recent_folders.retain(|r| *r != s);
+        self.settings.recent_folders.insert(0, s);
+        self.settings.recent_folders.truncate(10);
+        self.git.poke();
+    }
+
     fn close_doc(&mut self, index: usize) {
         if index >= self.docs.len() {
             return;
         }
         let doc = self.docs.remove(index);
+        self.pinned.remove(&doc.id);
+        if let Some(p) = &doc.path {
+            self.closed_tabs.retain(|x| x != p);
+            self.closed_tabs.push(p.clone());
+        }
         storage::recovery_remove(&doc.recovery_key);
         self.panes.remove_doc(doc.id);
         if self.docs.is_empty() {
@@ -714,6 +804,10 @@ impl App {
     }
 
     fn request_close(&mut self, index: usize) {
+        if self.docs.get(index).is_some_and(|d| self.pinned.contains(&d.id)) {
+            self.say("This tab is pinned. Right-click it to unpin first.");
+            return;
+        }
         match self.docs.get(index) {
             Some(d) if d.dirty => self.dialog = Some(Dialog::ConfirmClose(d.id)),
             Some(_) => self.close_doc(index),
@@ -758,6 +852,7 @@ impl App {
     fn git_tick(&mut self, ctx: &egui::Context) {
         let (snap, done) = self.git.poll();
         if let Some(s) = snap {
+            self.explorer.set_git(s.root.as_deref(), &s.changes);
             for d in &mut self.docs {
                 let base = d.path.as_ref().and_then(|p| s.baselines.get(p)).cloned().flatten();
                 d.set_git_base(base);
@@ -768,6 +863,7 @@ impl App {
                 Ok(m) => self.say(m),
                 Err(e) => self.say(e),
             }
+            self.reload_all_diffs();
             let root = self.git.root().map(Path::to_path_buf);
             match d.touched {
                 Touched::Nothing => {}
@@ -784,7 +880,7 @@ impl App {
         }
         let docs: Vec<PathBuf> = self.docs.iter().filter_map(|d| d.path.clone()).collect();
         let base = self.settings.git_refresh_secs;
-        let secs = if self.side_tab == SideTab::Git { base } else { (base * 3.0).max(8.0) };
+        let secs = base;
         let dir = self.git_dir();
         self.git.maybe_refresh(
             ctx,
@@ -835,6 +931,22 @@ impl App {
         match act {
             GitAct::Open(p) => self.open_path(&p),
             GitAct::Refresh => self.git.poke(),
+            GitAct::Diff(ch) => self.open_diff(diffview::Source::File(ch)),
+            GitAct::OpenCommit(c) => {
+                self.open_diff(diffview::Source::Commit { hash: c.hash, short: c.short, subject: c.subject })
+            }
+            GitAct::NewBranch => {
+                let dir = self.git.root().map(Path::to_path_buf).unwrap_or_default();
+                self.start_prompt(PromptKind::NewBranch, dir, None, String::new());
+            }
+            GitAct::SwitchBranch(name) => {
+                let Some(root) = self.git.root().map(Path::to_path_buf) else { return };
+                self.git.start_op(ctx, "Switching branch…", move || OpDone {
+                    result: git::checkout(&root, &name),
+                    touched: Touched::External,
+                    clear_message: false,
+                });
+            }
             GitAct::Init => {
                 let Some(dir) = self.git_dir() else { return };
                 self.git.start_op(ctx, "Initializing…", move || OpDone {
@@ -893,6 +1005,36 @@ impl App {
                                 OpDone { result, touched: Touched::Nothing, clear_message: true }
                             },
                         );
+                    }
+                    GitAct::Stage(ch) => {
+                        self.git.start_op(ctx, "Staging…", move || OpDone {
+                            result: git::stage(&root, &ch.path),
+                            touched: Touched::Nothing,
+                            clear_message: false,
+                        });
+                    }
+                    GitAct::Unstage(ch) => {
+                        let hc = self.git.snap.has_commits;
+                        self.git.start_op(ctx, "Unstaging…", move || OpDone {
+                            result: git::unstage(&root, &ch.path, hc),
+                            touched: Touched::Nothing,
+                            clear_message: false,
+                        });
+                    }
+                    GitAct::StageAll => {
+                        self.git.start_op(ctx, "Staging…", move || OpDone {
+                            result: git::stage_all(&root),
+                            touched: Touched::Nothing,
+                            clear_message: false,
+                        });
+                    }
+                    GitAct::UnstageAll => {
+                        let hc = self.git.snap.has_commits;
+                        self.git.start_op(ctx, "Unstaging…", move || OpDone {
+                            result: git::unstage_all(&root, hc),
+                            touched: Touched::Nothing,
+                            clear_message: false,
+                        });
                     }
                     GitAct::Push => {
                         self.git.start_op(ctx, "Pushing…", move || OpDone {
@@ -977,10 +1119,10 @@ impl App {
                     .map_err(|e| e.to_string())?;
             }
             PromptKind::NewFolder => fs::create_dir(&path).map_err(|e| e.to_string())?,
-            PromptKind::Rename => unreachable!(),
+            PromptKind::Rename | PromptKind::NewBranch => unreachable!(),
         }
         self.explorer.refresh();
-        self.explorer.state.set_expanded(&id_of(dir), true);
+        self.explorer.set_expanded(dir, true);
         if kind == PromptKind::NewFile {
             self.open_path(&path);
         }
@@ -1071,6 +1213,39 @@ impl App {
         }
     }
 
+    /// Moves a file or folder (drag and drop in the explorer) and keeps open tabs pointing at it.
+    fn move_path(&mut self, src: &Path, dst_dir: &Path) {
+        let Some(name) = src.file_name() else { return };
+        let dst = dst_dir.join(name);
+        if src.parent() == Some(dst_dir) || dst_dir.starts_with(src) {
+            return;
+        }
+        if dst.exists() {
+            self.say(format!("“{}” already exists in that folder", name.to_string_lossy()));
+            return;
+        }
+        match fs::rename(src, &dst) {
+            Ok(()) => {
+                for d in &mut self.docs {
+                    if let Some(rel) = d.path.as_deref().and_then(|p| p.strip_prefix(src).ok()).map(Path::to_path_buf) {
+                        d.path = Some(if rel.as_os_str().is_empty() { dst.clone() } else { dst.join(rel) });
+                    }
+                }
+                for m in &mut self.media {
+                    if let Ok(rel) = m.path.strip_prefix(src) {
+                        let rel = rel.to_path_buf();
+                        m.path = if rel.as_os_str().is_empty() { dst.clone() } else { dst.join(rel) };
+                    }
+                }
+                self.explorer.refresh();
+                self.explorer.set_expanded(dst_dir, true);
+                self.git.poke();
+                self.say(format!("Moved to {}", dst_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+            }
+            Err(e) => self.say(format!("Could not move: {e}")),
+        }
+    }
+
     fn start_prompt(&mut self, kind: PromptKind, dir: PathBuf, target: Option<PathBuf>, input: String) {
         self.dialog = Some(Dialog::Prompt(Prompt {
             kind,
@@ -1140,10 +1315,7 @@ impl App {
             }
             Action::OpenFolder => {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.explorer.open_folder(&dir);
-                    let active = self.active_path();
-                    self.explorer.reveal(active.as_deref());
-                    self.search = SearchState::default();
+                    self.open_folder(&dir);
                 }
             }
             Action::Save => {
@@ -1158,6 +1330,7 @@ impl App {
             }
             Action::CloseTab => match self.panes.active_tab() {
                 Some(Tab::Media(id)) => self.close_media(id),
+                Some(Tab::Panel(id)) => self.close_panel(id),
                 Some(Tab::Preview(_)) => {
                     if let Some(t) = self.panes.active_tab() {
                         self.panes.remove_tab(t);
@@ -1175,6 +1348,107 @@ impl App {
                 let on = self.settings.word_wrap;
                 self.say(format!("Word wrap {}", if on { "on" } else { "off" }));
             }
+            Action::NewTerminal => self.new_terminal(ctx),
+            Action::ToggleTerminal => {
+                let on_terminal = matches!(
+                    self.panes.active_tab(),
+                    Some(Tab::Panel(id)) if self.terminal_ids().contains(&id)
+                );
+                match self.terminal_ids().last().copied() {
+                    Some(id) if !on_terminal => self.show_panel(id),
+                    _ => self.new_terminal(ctx),
+                }
+            }
+            Action::Run => self.run_project(ctx),
+            Action::StopRun => {
+                let id = self.run_terminal;
+                if let Some(Panel::Term(t)) = self.panels.iter_mut().find(|p| Some(p.id()) == id) {
+                    t.send("\x03");
+                    self.say("Sent Ctrl+C to the Run terminal");
+                } else {
+                    self.say("Nothing is running");
+                }
+            }
+            Action::OpenKeybindings => {
+                let path = storage::keybindings_path();
+                if !path.exists() {
+                    let names = [
+                        ("Run", topbar::SC_RUN), ("StopRun", topbar::SC_STOP), ("ToggleTerminal", topbar::SC_TERMINAL),
+                        ("GoToLineDialog", topbar::SC_GOTO_LINE), ("GoToSymbol", topbar::SC_GOTO_SYMBOL),
+                        ("ReopenClosedTab", topbar::SC_REOPEN_TAB), ("FormatDocument", topbar::SC_FORMAT),
+                        ("LivePreview", topbar::SC_LIVE_PREVIEW), ("PreviewMarkdown", topbar::SC_PREVIEW),
+                        ("Palette", topbar::SC_PALETTE), ("Settings", topbar::SC_SETTINGS), ("ToggleWordWrap", topbar::SC_WRAP),
+                    ];
+                    let mut obj = serde_json::Map::new();
+                    for (n, sc) in names {
+                        obj.insert(n.into(), serde_json::Value::String(ctx.format_shortcut(&sc)));
+                    }
+                    if let Some(dir) = path.parent() {
+                        let _ = fs::create_dir_all(dir);
+                    }
+                    let _ = fs::write(&path, serde_json::to_string_pretty(&obj).unwrap_or_default());
+                }
+                self.open_path(&path);
+                self.say("Edit a shortcut, save, and it applies right away. Delete a line to restore its default.");
+            }
+            Action::ExportHtml => {
+                let Some(doc) = self.docs.get(self.active) else { return };
+                let Some(path) = doc.path.clone().filter(|_| doc.lang == crate::highlight::Lang::Markdown) else {
+                    self.say("Open a saved Markdown file to export it");
+                    return;
+                };
+                let out = path.with_extension("html");
+                let html = mdutil::export_html(&doc.text, &display_name(&path));
+                match fs::write(&out, html) {
+                    Ok(()) => {
+                        self.say(format!("Exported {}", display_name(&out)));
+                        let _ = run::open_in_browser(&out);
+                    }
+                    Err(e) => self.say(format!("Export failed: {e}")),
+                }
+            }
+            Action::GoToLineDialog => {
+                self.palette = Some(PaletteState { fresh: true, query: ":".into(), ..Default::default() });
+            }
+            Action::GoToSymbol => {
+                self.palette = Some(PaletteState { fresh: true, query: "@".into(), ..Default::default() });
+            }
+            Action::OpenRecent(i) => {
+                if let Some(p) = self.settings.recent_folders.get(i).cloned() {
+                    self.open_folder(Path::new(&p));
+                }
+            }
+            Action::ReopenClosedTab => {
+                while let Some(p) = self.closed_tabs.pop() {
+                    if p.is_file() {
+                        self.open_path(&p);
+                        break;
+                    }
+                }
+            }
+            Action::FormatDocument => {
+                let unit = if self.settings.tab_spaces { " ".repeat(self.settings.tab_width as usize) } else { "\t".to_string() };
+                match self.docs.get_mut(self.active) {
+                    Some(doc) => match format::format(doc.lang, &doc.text, &unit) {
+                        Some(t) => {
+                            doc.text = t;
+                            doc.extra.clear();
+                            doc.touch();
+                            self.say("Document formatted");
+                        }
+                        None => self.say("Nothing to format (or the file has errors)"),
+                    },
+                    None => {}
+                }
+            }
+            Action::PinTab => {
+                if let Some(Tab::Doc(id)) = self.panes.active_tab() {
+                    self.toggle_pin(id);
+                } else {
+                    self.say("Only document tabs can be pinned");
+                }
+            }
+            Action::ToggleMinimap => {}
             Action::LivePreview => {
                 let Some(doc) = self.docs.get(self.active) else { return };
                 if doc.lang != crate::highlight::Lang::Markdown {
@@ -1313,6 +1587,13 @@ impl App {
         let table = [
             (topbar::SC_PREVIEW, Action::PreviewMarkdown),
             (topbar::SC_LIVE_PREVIEW, Action::LivePreview),
+            (topbar::SC_GOTO_LINE, Action::GoToLineDialog),
+            (topbar::SC_GOTO_SYMBOL, Action::GoToSymbol),
+            (topbar::SC_REOPEN_TAB, Action::ReopenClosedTab),
+            (topbar::SC_FORMAT, Action::FormatDocument),
+            (topbar::SC_RUN, Action::Run),
+            (topbar::SC_STOP, Action::StopRun),
+            (topbar::SC_TERMINAL, Action::ToggleTerminal),
             (topbar::SC_PALETTE, Action::Palette),
             (topbar::SC_FIND_FILES, Action::FindInFiles),
             (topbar::SC_SAVE_AS, Action::SaveAs),
@@ -1329,10 +1610,12 @@ impl App {
             (topbar::SC_SETTINGS, Action::Settings),
             (topbar::SC_WRAP, Action::ToggleWordWrap),
         ];
+        let keymap = &self.keymap;
         let mut out = Vec::new();
         ctx.input_mut(|i| {
             let mut alt_used = false;
             for (sc, action) in table {
+                let sc = keymap.get(&format!("{action:?}")).copied().unwrap_or(sc);
                 if i.consume_shortcut(&sc) {
                     alt_used |= sc.modifiers.alt;
                     out.push(action);
@@ -1401,6 +1684,17 @@ struct ScrollSync {
     p_max: f32,
     /// A scroll position (from the editor?, fraction) the other side has yet to follow.
     pending: Option<(bool, f32)>,
+}
+
+/// Reads keybindings.json: {"Run": "F5", "ToggleTerminal": "Ctrl+`"}. Bad lines are skipped.
+fn load_keymap() -> HashMap<String, egui::KeyboardShortcut> {
+    let Ok(text) = fs::read_to_string(storage::keybindings_path()) else { return HashMap::new() };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return HashMap::new();
+    };
+    map.into_iter()
+        .filter_map(|(k, v)| Some((k, topbar::parse_shortcut(v.as_str()?)?)))
+        .collect()
 }
 
 fn collect_media(n: &storage::SessionNode, out: &mut Vec<String>) {
@@ -1534,63 +1828,52 @@ impl App {
                 }
             });
         } else {
-            const ROW_H: f32 = 28.0;
-            let current = self.active_path();
-            let mut tree_rect: Option<Rect> = None;
-            let scroll = egui::ScrollArea::vertical()
-                .id_salt("explorer_scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let r = ui.add(
-                        MaterialTreeView::new(&self.explorer.items, &mut self.explorer.state)
-                            .item_height(ROW_H)
-                            .indent_width(14.0)
-                            .id_salt("explorer_tree"),
-                    );
-                    tree_rect = Some(r.rect);
-                });
-            if let Some(clicked) = self.explorer.clicked_file(current.as_deref()) {
+            let out = self.explorer.ui(ui);
+            if let Some(clicked) = out.clicked {
                 if ui.input(|i| i.modifiers.alt) {
                     self.open_split(&clicked);
                 } else {
                     self.open_path(&clicked);
                 }
-            } else {
-                // Clicking the already-active file toggled it off; put it back.
-                let active = self.active_path();
-                self.explorer.select_only(active.as_deref());
             }
-
-            // Right-click: find the row under the pointer and open a menu.
-            let (secondary, pos) = ui.input(|i| {
-                (
-                    i.pointer.button_clicked(PointerButton::Secondary),
-                    i.pointer.interact_pos(),
-                )
-            });
-            if let (true, Some(p), Some(tr)) = (secondary, pos, tree_rect) {
-                if scroll.inner_rect.contains(p) {
-                    let mut rows = Vec::new();
-                    visible_paths(&self.explorer.items, &self.explorer.state, &mut rows);
-                    let idx = ((p.y - tr.top()) / ROW_H).floor();
-                    let target = (idx >= 0.0)
-                        .then(|| rows.get(idx as usize))
-                        .flatten()
-                        .map(PathBuf::from);
-                    let is_dir = target.as_deref().is_some_and(Path::is_dir);
-                    let is_root = target.is_some() && target.as_ref() == self.explorer.root.as_ref();
-                    self.tree_menu = Some(TreeMenu {
-                        pos: p,
-                        target,
-                        is_dir,
-                        is_root,
-                    });
-                }
+            if let Some((pos, target)) = out.context {
+                let is_dir = target.as_deref().is_some_and(Path::is_dir);
+                let is_root = target.is_some() && target.as_ref() == self.explorer.root.as_ref();
+                self.tree_menu = Some(TreeMenu { pos, target, is_dir, is_root });
+            }
+            if let Some((src, dst)) = out.moved {
+                self.move_path(&src, &dst);
             }
         }
 
         for a in actions {
             self.handle(&ctx, a);
+        }
+    }
+
+    fn branch_menu_ui(&mut self, ctx: &egui::Context) {
+        let Some(anchor) = self.branch_menu else { return };
+        let branches = self.git.snap.branches.clone();
+        let current = self.git.snap.branch.clone();
+        let mut open = true;
+        let mut menu = MaterialMenu::new(Id::unique("kiria_branch_menu"), &mut open).anchor_rect(anchor);
+        for b in &branches {
+            let icon = if *b == current { "check" } else { "fork_right" };
+            menu = menu.item(menu_item(b.as_str()).leading_icon(icon));
+        }
+        menu = menu.divider().item(menu_item("New Branch…").leading_icon("add"));
+        let resp = menu.show(ctx);
+        if let Some(idx) = resp.activated {
+            self.branch_menu = None;
+            if idx < branches.len() {
+                if branches[idx] != current {
+                    self.git_act(ctx, GitAct::SwitchBranch(branches[idx].clone()));
+                }
+            } else {
+                self.git_act(ctx, GitAct::NewBranch);
+            }
+        } else if !open {
+            self.branch_menu = None;
         }
     }
 
@@ -1660,10 +1943,13 @@ impl App {
         if let Tab::Media(id) = tab {
             return (self.media.iter().find(|m| m.id == id).map(|m| m.name()).unwrap_or_default(), false);
         }
+        if let Tab::Panel(id) = tab {
+            return (self.panels.iter().find(|p| p.id() == id).map(|p| p.title()).unwrap_or_default(), false);
+        }
         let doc = self.docs.iter().find(|d| d.id == tab.doc_id());
         let name = doc.map(|d| d.name()).unwrap_or_default();
         match tab {
-            Tab::Media(_) => (name, false),
+            Tab::Media(_) | Tab::Panel(_) => (name, false),
             Tab::Doc(_) => (name, doc.is_some_and(|d| d.dirty)),
             Tab::Preview(_) => (format!("Preview: {name}"), false),
         }
@@ -1711,11 +1997,13 @@ impl App {
 
         let mut select = None;
         let mut close = None;
+        let mut toggle_pin: Option<Tab> = None;
         let mut drag_start = None;
         let mut x = strip.left();
         for (i, (tab_ref, name, dirty)) in tabs.iter().enumerate() {
             let preview = matches!(tab_ref, Tab::Preview(_));
             let media_icon = match tab_ref {
+                Tab::Panel(id) => self.panels.iter().find(|p| p.id() == *id).map(|p| p.icon()),
                 Tab::Media(id) => self
                     .media
                     .iter()
@@ -1723,7 +2011,10 @@ impl App {
                     .map(|m| if m.kind == media::MediaKind::Audio { "audio_file" } else { "image" }),
                 _ => None,
             };
-            let label = if let Some(icon) = media_icon {
+            let is_pinned = matches!(tab_ref, Tab::Doc(d) if self.pinned.contains(d));
+            let label = if is_pinned {
+                format!("{}  {name}", material_symbol_text("push_pin"))
+            } else if let Some(icon) = media_icon {
                 format!("{}  {name}", material_symbol_text(icon))
             } else if preview {
                 format!("{}  {name}", material_symbol_text("visibility"))
@@ -1774,7 +2065,15 @@ impl App {
             );
 
             let show_x = tab.hovered() || close_resp.hovered() || active;
-            if *dirty && !(tab.hovered() || close_resp.hovered()) {
+            if is_pinned {
+                painter.text(
+                    close_rect.center(),
+                    Align2::CENTER_CENTER,
+                    material_symbol_text(if close_resp.hovered() { "keep_off" } else { "push_pin" }),
+                    icon_font.clone(),
+                    if *dirty { c(ColorRole::Primary) } else { text_color },
+                );
+            } else if *dirty && !(tab.hovered() || close_resp.hovered()) {
                 painter.circle_filled(close_rect.center(), 4.0, c(ColorRole::Primary));
             } else if show_x {
                 if close_resp.hovered() {
@@ -1796,7 +2095,9 @@ impl App {
             if tab.drag_started() && !close_resp.is_pointer_button_down_on() {
                 drag_start = Some(*tab_ref);
             }
-            if close_resp.clicked() || tab.middle_clicked() {
+            if tab.secondary_clicked() || (is_pinned && close_resp.clicked()) {
+                toggle_pin = Some(*tab_ref);
+            } else if close_resp.clicked() || tab.middle_clicked() {
                 close = Some(*tab_ref);
             } else if tab.clicked() {
                 select = Some(i);
@@ -1851,6 +2152,9 @@ impl App {
         if let Some(t) = drag_start {
             self.drag = Some(DragTab { tab: t, from: pid });
         }
+        if let Some(Tab::Doc(id)) = toggle_pin {
+            self.toggle_pin(id);
+        }
         if let Some(t) = close {
             self.pending_close.push(t);
             ui.ctx().request_repaint();
@@ -1878,6 +2182,7 @@ impl App {
                 self.sync_active();
             }
             Tab::Media(id) => self.close_media(id),
+            Tab::Panel(id) => self.close_panel(id),
         }
     }
 
@@ -1925,12 +2230,15 @@ impl App {
                 html_close_on_slash: self.settings.html_close_on_slash,
                 html_self_close_void: self.settings.html_self_close_void,
                 html_indent_between: self.settings.html_indent_between_tags,
+                html_emmet: self.settings.html_emmet,
             },
             matches: if focused && self.find.open { &self.find.chars } else { &[] },
             current_match: if focused { self.find.current } else { None },
             set_scroll,
             show_line_numbers: self.settings.show_line_numbers,
             highlight_line: self.settings.highlight_current_line,
+            indent_guides: self.settings.indent_guides,
+            bracket_match: self.settings.bracket_match,
             show_markers: self.settings.show_change_markers,
             show_diagnostics: self.settings.show_diagnostics,
         };
@@ -1938,6 +2246,10 @@ impl App {
         let out = editor::show(ui, doc, &params, cmd, focus);
         if out.changed {
             doc.touch();
+        }
+        let notice = doc.notice.take();
+        if let Some(n) = notice {
+            self.say(n);
         }
         if paired {
             let pane_hot = focused || ui.rect_contains_pointer(ui.min_rect());
@@ -1961,6 +2273,156 @@ impl App {
             self.cursor_info = (out.line, out.col, out.selected, out.lines);
             self.cursor_count = out.cursors;
         }
+    }
+
+    fn pane_panel(&mut self, ui: &mut egui::Ui, id: u64) {
+        let ctx = ui.ctx().clone();
+        let Some(i) = self.panels.iter().position(|p| p.id() == id) else { return };
+        if let Panel::Term(t) = &mut self.panels[i] {
+            if let Some(TermAct::Close) = t.show(ui) {
+                self.pending_close.push(Tab::Panel(id));
+            }
+            return;
+        }
+        let act = match &mut self.panels[i] {
+            Panel::Diff(d) => d.ui(ui),
+            Panel::Term(_) => None,
+        };
+        match act {
+            Some(DiffAct::Reload) => self.reload_diff(id),
+            Some(DiffAct::OpenFile(rel)) => {
+                if let Some(root) = self.git.root() {
+                    self.pending_open.push(root.join(rel));
+                }
+            }
+            Some(DiffAct::RevertHunk(patch)) => {
+                let Some(root) = self.git.root().map(Path::to_path_buf) else { return };
+                self.git.start_op(&ctx, "Reverting…", move || OpDone {
+                    result: git::revert_hunk(&root, &patch),
+                    touched: Touched::External,
+                    clear_message: false,
+                });
+            }
+            None => {}
+        }
+    }
+
+    fn terminal_ids(&self) -> Vec<u64> {
+        self.panels.iter().filter(|p| matches!(p, Panel::Term(_))).map(|p| p.id()).collect()
+    }
+
+    fn terminal_cwd(&self) -> PathBuf {
+        self.git_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// A new terminal tab in the focused pane.
+    fn new_terminal(&mut self, ctx: &egui::Context) {
+        let id = self.alloc_id();
+        let n = self.terminal_ids().len() + 1;
+        match Terminal::spawn(id, format!("Terminal {n}"), &self.terminal_cwd(), ctx) {
+            Ok(t) => {
+                self.panels.push(Panel::Term(t));
+                self.show_panel(id);
+            }
+            Err(e) => self.say(e),
+        }
+    }
+
+    /// F5: run the current file or project in the "Run" terminal.
+    fn run_project(&mut self, ctx: &egui::Context) {
+        // Run what is on screen, not what was last saved.
+        if let Some(i) = self.docs.iter().position(|d| Some(d.id) == self.panes.active_tab().map(|t| t.doc_id())) {
+            if let (true, Some(p)) = (self.docs[i].dirty, self.docs[i].path.clone()) {
+                let _ = self.docs[i].save_to(&p);
+            }
+        }
+        let file = match self.panes.active_tab() {
+            Some(Tab::Doc(id) | Tab::Preview(id)) => self.docs.iter().find(|d| d.id == id).and_then(|d| d.path.clone()),
+            _ => None,
+        };
+        match run::detect(self.explorer.root.as_deref(), file.as_deref()) {
+            None => self.say("Nothing to run here. Open a runnable file or a project folder."),
+            Some(Plan::Browser(p)) => match run::open_in_browser(&p) {
+                Ok(()) => self.say(format!("Opened {} in your browser", display_name(&p))),
+                Err(e) => self.say(e),
+            },
+            Some(Plan::Shell { command, cwd, label }) => {
+                let editor_pane = self.panes.focused;
+                let existing = self.run_terminal.filter(|id| self.panels.iter().any(|p| p.id() == *id));
+                let id = existing.unwrap_or_else(|| self.alloc_id());
+                // A fresh shell each time: right folder, no half-finished command underneath.
+                match Terminal::spawn(id, format!("Run: {label}"), &cwd, ctx) {
+                    Ok(mut t) => {
+                        t.no_autofocus();
+                        t.send(&format!("{command}\r"));
+                        match self.panels.iter().position(|p| p.id() == id) {
+                            Some(i) => self.panels[i] = Panel::Term(t),
+                            None => {
+                                self.panels.push(Panel::Term(t));
+                                self.panes.drop_tab(editor_pane, layout::Zone::Bottom, Tab::Panel(id));
+                                self.panes.focused = editor_pane;
+                                self.sync_active();
+                            }
+                        }
+                        self.run_terminal = Some(id);
+                        self.say(format!("Running: {command}"));
+                    }
+                    Err(e) => self.say(e),
+                }
+            }
+        }
+    }
+
+    fn fill_diff(&self, d: &mut DiffView) {
+        let Some(root) = self.git.root() else {
+            d.set_text(Err("This folder is not a Git repository".into()));
+            return;
+        };
+        let r = match &d.source {
+            diffview::Source::File(c) => git::diff_file(root, c, self.git.snap.has_commits),
+            diffview::Source::Commit { hash, .. } => git::show_commit(root, hash),
+        };
+        d.set_text(r);
+    }
+
+    fn reload_diff(&mut self, id: u64) {
+        if let Some(i) = self.panels.iter().position(|p| p.id() == id) {
+            if !matches!(self.panels[i], Panel::Diff(_)) {
+                return;
+            }
+            let Panel::Diff(mut d) = self.panels.remove(i) else { return };
+            self.fill_diff(&mut d);
+            self.panels.insert(i, Panel::Diff(d));
+        }
+    }
+
+    fn reload_all_diffs(&mut self) {
+        let ids: Vec<u64> = self.panels.iter().map(|p| p.id()).collect();
+        for id in ids {
+            self.reload_diff(id);
+        }
+    }
+
+    fn open_diff(&mut self, source: diffview::Source) {
+        let same = |a: &diffview::Source, b: &diffview::Source| match (a, b) {
+            (diffview::Source::File(x), diffview::Source::File(y)) => x.path == y.path,
+            (diffview::Source::Commit { hash: x, .. }, diffview::Source::Commit { hash: y, .. }) => x == y,
+            _ => false,
+        };
+        let existing = self.panels.iter().find_map(|p| match p {
+            Panel::Diff(d) if same(&d.source, &source) => Some(d.id),
+            _ => None,
+        });
+        if let Some(id) = existing {
+            self.reload_diff(id);
+            self.show_panel(id);
+            return;
+        }
+        let id = self.alloc_id();
+        let mut d = DiffView::new(id, source);
+        self.fill_diff(&mut d);
+        self.panels.push(Panel::Diff(d));
+        self.show_panel(id);
     }
 
     fn pane_preview(&mut self, ui: &mut egui::Ui, did: u64) {
@@ -2031,6 +2493,7 @@ impl App {
             match tab {
                 Some(Tab::Doc(id)) => self.pane_editor(ui, id, focused),
                 Some(Tab::Preview(id)) => self.pane_preview(ui, id),
+                Some(Tab::Panel(id)) => self.pane_panel(ui, id),
                 Some(Tab::Media(id)) => {
                     let mut vol = self.settings.media_volume;
                     if let Some(m) = self.media.iter_mut().find(|m| m.id == id) {
@@ -2179,7 +2642,7 @@ impl App {
     }
 
     fn central(&mut self, ui: &mut egui::Ui) -> Vec<Action> {
-        if self.docs.is_empty() && self.media.is_empty() {
+        if self.docs.is_empty() && self.media.is_empty() && self.panels.is_empty() {
             return self.welcome(ui);
         }
         self.pane_rects.clear();
@@ -2191,6 +2654,9 @@ impl App {
         // Now that the tree is back in place it is safe to change it.
         for t in std::mem::take(&mut self.pending_close) {
             self.do_close(t);
+        }
+        for p in std::mem::take(&mut self.pending_open) {
+            self.open_path(&p);
         }
         Vec::new()
     }
@@ -2396,7 +2862,7 @@ impl App {
 
     // ------------------------------------------------------------ status bar
 
-    fn status_bar(&self, ui: &mut egui::Ui) {
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let muted = theme::color(&ctx, ColorRole::OnSurfaceVariant);
         let strong = theme::color(&ctx, ColorRole::OnSurface);
@@ -2404,7 +2870,31 @@ impl App {
 
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
-            ui.add_space(10.0);
+            ui.add_space(8.0);
+            // Terminal and Run buttons.
+            for (icon, tip, act) in [
+                ("terminal", "Terminal (Ctrl+`)", Action::ToggleTerminal),
+                ("play_arrow", "Run (F5)", Action::Run),
+            ] {
+                let b = ui
+                    .add(egui::Label::new(RichText::new(material_symbol_text(icon)).size(17.0).color(strong)).sense(Sense::click()))
+                    .on_hover_text(tip)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if b.clicked() {
+                    self.queued.push(act);
+                }
+            }
+            if let Some(Tab::Panel(id)) = self.panes.active_tab() {
+                if let Some(p) = self.panels.iter().find(|p| p.id() == id) {
+                    let kind = if matches!(p, Panel::Term(_)) { "Terminal" } else { "Diff" };
+                    ui.label(txt(p.title(), strong));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(6.0);
+                        ui.label(txt(kind.into(), strong));
+                    });
+                    return;
+                }
+            }
             if let Some(Tab::Media(id)) = self.panes.active_tab() {
                 if let Some(m) = self.media.iter().find(|m| m.id == id) {
                     let kind = if m.kind == media::MediaKind::Audio { "Audio" } else { "Image" };
@@ -2413,7 +2903,13 @@ impl App {
                         ui.add_space(6.0);
                         ui.label(txt(kind.into(), strong));
                         if self.git.root().is_some() {
-                            ui.label(txt(format!("{} {}", material_symbol_text("fork_right"), self.git.snap.branch), muted));
+                            let chip = ui
+                                .add(egui::Label::new(txt(format!("{} {}", material_symbol_text("fork_right"), self.git.snap.branch), muted)).sense(Sense::click()))
+                                .on_hover_text("Switch branch")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if chip.clicked() {
+                                self.branch_menu = Some(chip.rect);
+                            }
                         }
                     });
                     return;
@@ -2459,10 +2955,13 @@ impl App {
                     ui.label(txt(format!("{} {}", material_symbol_text("error"), msg), Color32::from_rgb(0xE5, 0x39, 0x35)));
                 }
                 if self.git.root().is_some() {
-                    ui.label(txt(
-                        format!("{} {}", material_symbol_text("fork_right"), self.git.snap.branch),
-                        muted,
-                    ));
+                    let chip = ui
+                        .add(egui::Label::new(txt(format!("{} {}", material_symbol_text("fork_right"), self.git.snap.branch), muted)).sense(Sense::click()))
+                        .on_hover_text("Switch branch")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if chip.clicked() {
+                        self.branch_menu = Some(chip.rect);
+                    }
                 }
                 ui.label(txt(
                     format!("Wrap {}", if self.settings.word_wrap { "on" } else { "off" }),
@@ -2672,6 +3171,8 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings, tab: &mut SettingsTab) {
                         section(ui, "Display");
                         ui.add(egui_material3::switch(&mut s.show_line_numbers).text("Line numbers"));
                         ui.add(egui_material3::switch(&mut s.highlight_current_line).text("Highlight the current line"));
+                        ui.add(egui_material3::switch(&mut s.indent_guides).text("Indent guides"));
+                        ui.add(egui_material3::switch(&mut s.bracket_match).text("Highlight the matching bracket"));
                         ui.add(egui_material3::switch(&mut s.show_change_markers).text("Change markers in the gutter"));
                         hint(ui, "Green, orange and red bars next to added, changed and removed lines (compared with Git's last commit).");
                         ui.add_space(14.0);
@@ -2697,6 +3198,7 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings, tab: &mut SettingsTab) {
                             ui.add(egui_material3::switch(&mut s.html_self_close_void).text("Write void elements as <br />"));
                         });
                         ui.add(egui_material3::switch(&mut s.html_close_on_slash).text("Complete the closing tag after typing </"));
+                        ui.add(egui_material3::switch(&mut s.html_emmet).text("Emmet: Tab expands ul>li*3, div.card, !"));
                         ui.add(egui_material3::switch(&mut s.html_indent_between_tags).text("Enter between <div></div> opens an indented block"));
                         ui.add_space(18.0);
                         section(ui, "Markdown");
@@ -3156,6 +3658,7 @@ impl App {
                     PromptKind::NewFile => "New file",
                     PromptKind::NewFolder => "New folder",
                     PromptKind::Rename => "Rename",
+                    PromptKind::NewBranch => "New branch",
                 };
                 let confirm = if p.kind == PromptKind::Rename { "Rename" } else { "Create" };
                 let mut submit = false;
@@ -3163,6 +3666,7 @@ impl App {
                 let mut fresh = p.fresh;
                 let where_ = match (&p.kind, &p.target) {
                     (PromptKind::Rename, Some(t)) => format!("Rename “{}” to:", display_name(t)),
+                    (PromptKind::NewBranch, _) => "Create and switch to a new branch:".to_string(),
                     _ => format!("In “{}”:", display_name(&p.dir)),
                 };
                 let r = MaterialDialog::new(Id::unique("dlg_prompt"), title, &mut open)
@@ -3195,6 +3699,20 @@ impl App {
                             Some(t) => self.rename_entry(t, &p.input),
                             None => Ok(()),
                         },
+                        PromptKind::NewBranch => {
+                            let name = p.input.trim().to_string();
+                            match self.git.root().map(Path::to_path_buf) {
+                                Some(root) if !name.is_empty() && !name.contains(char::is_whitespace) => {
+                                    self.git.start_op(ctx, "Creating branch…", move || OpDone {
+                                        result: git::create_branch(&root, &name),
+                                        touched: Touched::External,
+                                        clear_message: false,
+                                    });
+                                    Ok(())
+                                }
+                                _ => Err("Branch names cannot be empty or contain spaces".to_string()),
+                            }
+                        }
                         kind => self.create_entry(kind, &p.dir, &p.input),
                     };
                     match result {
@@ -3318,7 +3836,26 @@ impl eframe::App for App {
 
         // Palette.
         if let Some(st) = &mut self.palette {
-            match palette::show(&ctx, st, &self.palette_cmds, &self.explorer.files, self.explorer.root.as_deref()) {
+            let mut cmds = self.palette_cmds.clone();
+            if let Some(doc) = self.docs.get(self.active) {
+                for sym in symbols::outline(doc.lang, &doc.text).into_iter().take(500) {
+                    cmds.push(palette::Cmd {
+                        title: format!("@ {}", sym.name),
+                        icon: sym.icon,
+                        shortcut: None,
+                        action: Action::GoToLine(sym.line),
+                    });
+                }
+            }
+            for (i, f) in self.settings.recent_folders.iter().enumerate() {
+                cmds.push(palette::Cmd {
+                    title: format!("Open Recent: {}", display_name(Path::new(f))),
+                    icon: "history",
+                    shortcut: None,
+                    action: Action::OpenRecent(i),
+                });
+            }
+            match palette::show(&ctx, st, &cmds, &self.explorer.files, self.explorer.root.as_deref()) {
                 palette::Outcome::Open => {}
                 palette::Outcome::Close => self.palette = None,
                 palette::Outcome::Run(a) => {
@@ -3368,6 +3905,7 @@ impl eframe::App for App {
             )
             .show(ui, |ui| self.sidebar(ui));
         self.tree_menu_ui(&ctx);
+        self.branch_menu_ui(&ctx);
 
         // Editor area (split panes) in the middle.
         self.sync_active_if_needed();

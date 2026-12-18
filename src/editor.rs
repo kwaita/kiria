@@ -53,6 +53,8 @@ pub struct Params<'a> {
     pub set_scroll: Option<f32>,
     pub show_line_numbers: bool,
     pub highlight_line: bool,
+    pub indent_guides: bool,
+    pub bracket_match: bool,
     pub show_markers: bool,
     pub show_diagnostics: bool,
 }
@@ -283,6 +285,20 @@ pub fn show(
         if down {
             add_cursor(&ctx, id, doc, false);
         }
+        // Ctrl+V with an image on the clipboard: save it next to the file and link it.
+        if doc.lang == highlight::Lang::Markdown && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::V)) {
+            match crate::mdutil::paste_image(doc.path.as_deref()) {
+                Ok(Some(link)) => {
+                    ctx.input_mut(|i| {
+                        i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
+                        i.events.push(egui::Event::Text(link));
+                    });
+                    doc.notice = Some("Pasted image saved in assets/".into());
+                }
+                Ok(None) => {}
+                Err(e) => doc.notice = Some(e),
+            }
+        }
     }
     edited_by_us |= intercept(&ctx, id, doc, &params.edit);
 
@@ -508,6 +524,51 @@ pub fn show(
                     }
                 }
                 ui.painter().set(match_slot, Shape::Vec(shapes));
+            }
+
+            // Indent guides: a faint line at every indent level of each row.
+            if params.indent_guides {
+                let tw = params.edit.tab_width.max(1);
+                let faint = ui.visuals().text_color().gamma_multiply(0.24);
+                let clip = ui.clip_rect();
+                let mut guide = Vec::new();
+                for placed in &galley.rows {
+                    let ry = output.galley_pos.y + placed.pos.y;
+                    if ry + row_h < clip.top() || ry > clip.bottom() {
+                        continue;
+                    }
+                    let mut cols = 0usize;
+                    for g in &placed.row.glyphs {
+                        match g.chr {
+                            ' ' => cols += 1,
+                            '\t' => cols += tw - cols % tw,
+                            _ => break,
+                        }
+                    }
+                    let mut k = 0;
+                    while k < cols {
+                        let x = output.galley_pos.x + placed.pos.x + k as f32 * char_w;
+                        guide.push(Shape::line_segment([egui::pos2(x, ry), egui::pos2(x, ry + row_h)], Stroke::new(1.0, faint)));
+                        k += tw;
+                    }
+                }
+                ui.painter().extend(guide);
+            }
+
+            // Matching bracket of the one next to the caret.
+            if params.bracket_match {
+                if let Some(idx) = output.cursor_range.filter(|r| r.is_empty()).map(|r| r.primary.index.0) {
+                    if let Some((a, b)) = matching_bracket(&doc.text, idx) {
+                        let mut boxes = Vec::new();
+                        for at in [a, b] {
+                            let r = galley.pos_from_cursor(CCursor::new(at)).translate(off);
+                            let rr = Rect::from_min_size(r.min, egui::vec2(char_w, r.height()));
+                            boxes.push(Shape::rect_filled(rr, 2.0, c_primary.gamma_multiply(0.22)));
+                            boxes.push(Shape::rect_stroke(rr, 2.0, Stroke::new(1.0, c_primary.gamma_multiply(0.8)), egui::StrokeKind::Inside));
+                        }
+                        ui.painter().extend(boxes);
+                    }
+                }
             }
 
             // Wavy red lines under syntax problems.
@@ -752,4 +813,74 @@ pub fn line_start_char(text: &str, line: usize) -> usize {
         chars += l.chars().count() + 1;
     }
     chars.saturating_sub(1)
+}
+
+/// The bracket pair at / just before char index `idx`: (this one, its partner), as char indexes.
+fn matching_bracket(text: &str, idx: usize) -> Option<(usize, usize)> {
+    // Only a window around the caret is looked at, so huge files stay cheap.
+    const WINDOW: usize = 20_000;
+    let start = idx.saturating_sub(WINDOW);
+    let chars: Vec<char> = text.chars().skip(start).take(WINDOW * 2).collect();
+    let at = |i: usize| i.checked_sub(start).and_then(|k| chars.get(k)).copied();
+    let (pos, ch) = [idx, idx.wrapping_sub(1)]
+        .into_iter()
+        .filter(|p| *p != usize::MAX)
+        .find_map(|p| at(p).filter(|c| "()[]{}".contains(*c)).map(|c| (p, c)))?;
+    let (partner, forward) = match ch {
+        '(' => (')', true),
+        '[' => (']', true),
+        '{' => ('}', true),
+        ')' => ('(', false),
+        ']' => ('[', false),
+        _ => ('{', false),
+    };
+    let mut depth = 0i32;
+    if forward {
+        let mut i = pos;
+        while let Some(c) = at(i) {
+            if c == ch {
+                depth += 1;
+            } else if c == partner {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((pos, i));
+                }
+            }
+            i += 1;
+        }
+    } else {
+        let mut i = pos;
+        loop {
+            let c = at(i)?;
+            if c == ch {
+                depth += 1;
+            } else if c == partner {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((pos, i));
+                }
+            }
+            if i == 0 || i <= start {
+                return None;
+            }
+            i -= 1;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod bracket_tests {
+    use super::*;
+
+    #[test]
+    fn finds_partners_in_both_directions() {
+        let t = "f(a[1], {b})";
+        assert_eq!(matching_bracket(t, 1), Some((1, 11))); // caret right before '('
+        assert_eq!(matching_bracket(t, 12), Some((11, 1))); // caret right after ')'
+        assert_eq!(matching_bracket(t, 6), Some((5, 3)), "caret after the ']'");
+        assert_eq!(matching_bracket("(((", 0), None);
+        assert_eq!(matching_bracket("abc", 1), None);
+        assert_eq!(matching_bracket("{ é }", 4), Some((4, 0)));
+    }
 }

@@ -21,6 +21,16 @@ pub enum GitAct {
     Open(PathBuf),
     DiscardFile(Change),
     DiscardAll,
+    /// Show the diff of a changed file.
+    Diff(Change),
+    /// Show a commit.
+    OpenCommit(crate::git::Commit),
+    Stage(Change),
+    Unstage(Change),
+    StageAll,
+    UnstageAll,
+    SwitchBranch(String),
+    NewBranch,
     Commit,
     CommitPush,
     Push,
@@ -188,7 +198,7 @@ impl GitState {
 
 fn kind_color(k: ChangeKind) -> Color32 {
     match k {
-        ChangeKind::Modified => ORANGE,
+        ChangeKind::Modified => crate::explorer::AMBER,
         ChangeKind::Added | ChangeKind::Untracked => GREEN,
         ChangeKind::Deleted | ChangeKind::Conflict => RED,
     }
@@ -414,25 +424,42 @@ pub fn ui(ui: &mut egui::Ui, g: &mut GitState, has_dir: bool) -> Vec<GitAct> {
 
     ui.allocate_ui_with_layout(vec2(w, top_h), Layout::top_down(Align::Min), |ui| {
         ui.set_min_height(top_h);
-        ui.horizontal(|ui| {
-            ui.add_space(6.0);
-            ui.label(RichText::new("CHANGES").size(11.5).strong().color(muted));
-            ui.label(
-                RichText::new(g.snap.changes.len().to_string())
-                    .size(11.5)
-                    .color(c(ColorRole::OnPrimaryContainer)),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_btn(ui, "undo", "Discard all changes", idle && !g.snap.changes.is_empty()) {
-                    acts.push(GitAct::DiscardAll);
-                }
-            });
-        });
+        let staged: Vec<&Change> = g.snap.changes.iter().filter(|c| c.staged).collect();
+        let unstaged: Vec<&Change> = g.snap.changes.iter().filter(|c| !c.staged).collect();
         egui::ScrollArea::vertical()
             .id_salt("git_changes")
             .auto_shrink([false, false])
             .max_height(ui.available_height())
             .show(ui, |ui| {
+                if !staged.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("STAGED CHANGES").size(11.5).strong().color(muted));
+                        ui.label(RichText::new(staged.len().to_string()).size(11.5).color(c(ColorRole::OnPrimaryContainer)));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_btn(ui, "remove", "Unstage all", idle) {
+                                acts.push(GitAct::UnstageAll);
+                            }
+                        });
+                    });
+                    for ch in &staged {
+                        change_row(ui, &root, ch, idle, &mut acts);
+                    }
+                    ui.add_space(6.0);
+                }
+                ui.horizontal(|ui| {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("CHANGES").size(11.5).strong().color(muted));
+                    ui.label(RichText::new(unstaged.len().to_string()).size(11.5).color(c(ColorRole::OnPrimaryContainer)));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_btn(ui, "undo", "Discard all changes", idle && !g.snap.changes.is_empty()) {
+                            acts.push(GitAct::DiscardAll);
+                        }
+                        if icon_btn(ui, "add", "Stage all changes", idle && !unstaged.is_empty()) {
+                            acts.push(GitAct::StageAll);
+                        }
+                    });
+                });
                 if g.snap.changes.is_empty() {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -440,7 +467,7 @@ pub fn ui(ui: &mut egui::Ui, g: &mut GitState, has_dir: bool) -> Vec<GitAct> {
                         ui.label(RichText::new("No changes").color(muted));
                     });
                 }
-                for ch in &g.snap.changes {
+                for ch in &unstaged {
                     change_row(ui, &root, ch, idle, &mut acts);
                 }
             });
@@ -470,7 +497,7 @@ pub fn ui(ui: &mut egui::Ui, g: &mut GitState, has_dir: bool) -> Vec<GitAct> {
             }
             let n = g.snap.commits.len();
             for (i, cm) in g.snap.commits.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
                 let p = ui.painter();
                 if resp.hovered() {
                     p.rect_filled(rect, 6.0, c(ColorRole::SurfaceContainerHigh));
@@ -511,6 +538,9 @@ pub fn ui(ui: &mut egui::Ui, g: &mut GitState, has_dir: bool) -> Vec<GitAct> {
                     FontId::proportional(11.5),
                     muted,
                 );
+                if resp.clicked() {
+                    acts.push(GitAct::OpenCommit(cm.clone()));
+                }
                 resp.on_hover_text(format!(
                     "{}\n{} · {}\n{}\n{}",
                     cm.subject,
@@ -529,8 +559,8 @@ fn change_row(ui: &mut egui::Ui, root: &Path, ch: &Change, idle: bool, acts: &mu
     let ctx = ui.ctx().clone();
     let c = |r| theme::color(&ctx, r);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-    // The discard button sits on top of the row, so ask the pointer position
-    // directly; `resp.hovered()` goes false while over the button.
+    // The icons sit on top of the row, so ask the pointer position directly;
+    // `resp.hovered()` goes false while over one of them.
     let hovered = ui.rect_contains_pointer(rect) && ui.is_enabled();
     if hovered {
         ui.painter().rect_filled(rect, 6.0, c(ColorRole::SurfaceContainerHigh));
@@ -541,7 +571,7 @@ fn change_row(ui: &mut egui::Ui, root: &Path, ch: &Change, idle: bool, acts: &mu
     };
     let col = kind_color(ch.kind);
     let deleted = ch.kind == ChangeKind::Deleted;
-    let right_pad = if hovered { 58.0 } else { 30.0 };
+    let right_pad = if hovered { 112.0 } else { 30.0 };
     let clip = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 8.0, rect.top()),
         egui::pos2(rect.right() - right_pad, rect.bottom()),
@@ -568,21 +598,37 @@ fn change_row(ui: &mut egui::Ui, root: &Path, ch: &Change, idle: bool, acts: &mu
         col,
     );
     if hovered && idle {
-        let r = egui::Rect::from_center_size(egui::pos2(rect.right() - 40.0, rect.center().y), vec2(22.0, 22.0));
-        let rr = ui.interact(r, resp.id.with("discard"), Sense::click());
-        if rr.hovered() {
-            ui.painter().rect_filled(r, 11.0, c(ColorRole::OnSurface).gamma_multiply(0.14));
-        }
-        ui.painter().text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            material_symbol_text("undo"),
-            FontId::proportional(16.0),
-            c(ColorRole::OnSurfaceVariant),
-        );
-        if rr.on_hover_text("Discard changes in this file").clicked() {
-            acts.push(GitAct::DiscardFile(ch.clone()));
-            return;
+        // [open file] [stage / unstage] [discard]
+        let specs: [(&str, &str, f32); 3] = [
+            ("file_open", "Open file", 100.0),
+            (if ch.staged { "remove" } else { "add" }, if ch.staged { "Unstage" } else { "Stage" }, 74.0),
+            ("undo", "Discard changes", 48.0),
+        ];
+        for (i, (icon, tip, off)) in specs.iter().enumerate() {
+            if i == 0 && deleted {
+                continue;
+            }
+            let r = egui::Rect::from_center_size(egui::pos2(rect.right() - off, rect.center().y), vec2(22.0, 22.0));
+            let rr = ui.interact(r, resp.id.with(("act", i)), Sense::click());
+            if rr.hovered() {
+                ui.painter().rect_filled(r, 11.0, c(ColorRole::OnSurface).gamma_multiply(0.14));
+            }
+            ui.painter().text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                material_symbol_text(icon),
+                FontId::proportional(16.0),
+                c(ColorRole::OnSurfaceVariant),
+            );
+            if rr.on_hover_text(*tip).clicked() {
+                match i {
+                    0 => acts.push(GitAct::Open(root.join(&ch.path))),
+                    1 if ch.staged => acts.push(GitAct::Unstage(ch.clone())),
+                    1 => acts.push(GitAct::Stage(ch.clone())),
+                    _ => acts.push(GitAct::DiscardFile(ch.clone())),
+                }
+                return;
+            }
         }
     }
     let resp = resp.on_hover_text(format!(
@@ -596,7 +642,7 @@ fn change_row(ui: &mut egui::Ui, root: &Path, ch: &Change, idle: bool, acts: &mu
             ChangeKind::Modified => "",
         }
     ));
-    if resp.clicked() && !deleted {
-        acts.push(GitAct::Open(root.join(&ch.path)));
+    if resp.clicked() {
+        acts.push(GitAct::Diff(ch.clone()));
     }
 }

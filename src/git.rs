@@ -36,6 +36,8 @@ pub struct Change {
     /// Path relative to the repository root, always with `/` separators.
     pub path: String,
     pub kind: ChangeKind,
+    /// This entry is about what is in the index (staged), not the work tree.
+    pub staged: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -62,6 +64,7 @@ pub struct Snapshot {
     pub ahead: usize,
     pub behind: usize,
     pub changes: Vec<Change>,
+    pub branches: Vec<String>,
     pub commits: Vec<Commit>,
     /// What each open file looked like at HEAD (the base for the gutter markers).
     /// `Some("")` for brand-new files, `None` when git has no opinion.
@@ -190,6 +193,15 @@ pub fn repo_root(dir: &Path) -> Result<Option<PathBuf>, RunError> {
     }
 }
 
+fn kind_of(k: char) -> ChangeKind {
+    match k {
+        'A' | 'C' => ChangeKind::Added,
+        'D' => ChangeKind::Deleted,
+        _ => ChangeKind::Modified,
+    }
+}
+
+/// One entry per (file, side): a file can be both staged and modified again.
 fn parse_status(raw: &str) -> Vec<Change> {
     let mut out = Vec::new();
     for entry in raw.split('\0') {
@@ -199,23 +211,20 @@ fn parse_status(raw: &str) -> Vec<Change> {
         let b = entry.as_bytes();
         let (x, y) = (b[0] as char, b[1] as char);
         let path = entry[3..].to_string();
-        let kind = if x == '?' && y == '?' {
-            ChangeKind::Untracked
+        if x == '?' && y == '?' {
+            out.push(Change { path, kind: ChangeKind::Untracked, staged: false });
         } else if x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D') {
-            ChangeKind::Conflict
+            out.push(Change { path, kind: ChangeKind::Conflict, staged: false });
+        } else if x == 'A' && y == 'D' {
+            // added, then deleted in the work tree: nothing left
         } else {
-            let k = if y != ' ' { y } else { x };
-            match k {
-                'A' | 'C' => ChangeKind::Added,
-                'D' => ChangeKind::Deleted,
-                _ => ChangeKind::Modified,
+            if x != ' ' {
+                out.push(Change { path: path.clone(), kind: kind_of(x), staged: true });
             }
-        };
-        // `AD` (added, then deleted in the work tree) is simply gone.
-        if x == 'A' && y == 'D' {
-            continue;
+            if y != ' ' {
+                out.push(Change { path, kind: kind_of(y), staged: false });
+            }
         }
-        out.push(Change { path, kind });
     }
     out.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
     out
@@ -259,6 +268,9 @@ pub fn snapshot(dir: &Path, docs: &[PathBuf], history: usize) -> Snapshot {
             s.behind = it.next().unwrap_or(0);
             s.ahead = it.next().unwrap_or(0);
         }
+    }
+    if let Ok(b) = run(&top, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]) {
+        s.branches = b.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
     }
     if let Ok(st) = run(&top, &["status", "--porcelain=v1", "-z", "-uall", "--no-renames"]) {
         s.changes = parse_status(&st);
@@ -361,9 +373,95 @@ pub fn commit(top: &Path, message: &str) -> Result<String, String> {
     if msg.is_empty() {
         return Err("A commit needs a message".into());
     }
-    map(run(top, &["add", "-A"]))?;
+    // Commit what is staged; with nothing staged, commit everything.
+    let staged = run(top, &["diff", "--cached", "--name-only"]).is_ok_and(|o| !o.trim().is_empty());
+    if !staged {
+        map(run(top, &["add", "-A"]))?;
+    }
     map(run(top, &["commit", "-m", msg]))?;
     Ok("Committed".into())
+}
+
+pub fn stage(top: &Path, rel: &str) -> Result<String, String> {
+    map(run(top, &["add", "-A", "--", rel])).map(|_| format!("Staged {rel}"))
+}
+
+pub fn unstage(top: &Path, rel: &str, has_commits: bool) -> Result<String, String> {
+    if has_commits {
+        map(run(top, &["restore", "--staged", "--", rel]))?;
+    } else {
+        map(run(top, &["rm", "--cached", "-q", "--", rel]))?;
+    }
+    Ok(format!("Unstaged {rel}"))
+}
+
+pub fn stage_all(top: &Path) -> Result<String, String> {
+    map(run(top, &["add", "-A"])).map(|_| "Staged all changes".into())
+}
+
+pub fn unstage_all(top: &Path, has_commits: bool) -> Result<String, String> {
+    if has_commits {
+        map(run(top, &["reset", "-q"]))?;
+    } else {
+        let _ = run(top, &["rm", "-r", "--cached", "-q", "."]);
+    }
+    Ok("Unstaged all changes".into())
+}
+
+pub fn checkout(top: &Path, branch: &str) -> Result<String, String> {
+    map(run(top, &["checkout", branch])).map(|_| format!("Switched to {branch}"))
+}
+
+pub fn create_branch(top: &Path, name: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.is_empty() || n.contains(char::is_whitespace) {
+        return Err("Branch names cannot be empty or contain spaces".into());
+    }
+    map(run(top, &["checkout", "-b", n])).map(|_| format!("Created and switched to {n}"))
+}
+
+/// The diff of one file against HEAD (staged and unstaged together).
+pub fn diff_file(top: &Path, change: &Change, has_commits: bool) -> Result<String, String> {
+    let rel = change.path.as_str();
+    if change.kind == ChangeKind::Untracked || !has_commits {
+        // Everything is new: show the whole file as added.
+        let text = std::fs::read_to_string(top.join(rel)).map_err(|e| e.to_string())?;
+        let n = text.lines().count();
+        let mut d = format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{n} @@\n");
+        for l in text.lines() {
+            d.push('+');
+            d.push_str(l);
+            d.push('\n');
+        }
+        return Ok(d);
+    }
+    map(run(top, &["diff", "HEAD", "--no-color", "--no-ext-diff", "-U3", "--", rel]))
+}
+
+/// A commit: message, then its patch.
+pub fn show_commit(top: &Path, hash: &str) -> Result<String, String> {
+    map(run(top, &["show", "--no-color", "--no-ext-diff", "--format=%an <%ae>%n%ar%n%n%B%n", "-U3", hash]))
+}
+
+/// Undoes one hunk in the work tree (`patch` is a file header plus the hunk).
+pub fn revert_hunk(top: &Path, patch: &str) -> Result<String, String> {
+    let mut child = command(top)
+        .args(["apply", "-R", "--recount", "--whitespace=nowarn", "-"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    {
+        use std::io::Write;
+        if let Some(mut i) = child.stdin.take() {
+            let _ = i.write_all(patch.as_bytes());
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok("Reverted the change".into())
+    } else {
+        Err(first_lines(&String::from_utf8_lossy(&out.stderr), 2))
+    }
 }
 
 pub fn push(top: &Path) -> Result<String, String> {
@@ -452,7 +550,7 @@ mod tests {
         let ch = s.changes[0].clone();
         discard_file(&d, &ch, true).unwrap();
         assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "one\n");
-        let c = Change { path: "c.txt".into(), kind: ChangeKind::Untracked };
+        let c = Change { path: "c.txt".into(), kind: ChangeKind::Untracked, staged: false };
         discard_file(&d, &c, true).unwrap();
         assert!(!d.join("c.txt").exists());
         assert!(d.join("a.txt").exists());
@@ -496,6 +594,54 @@ mod tests {
         assert_eq!(snapshot(&d, &[], 10).changes.len(), 1);
         let _ = fs::remove_dir_all(&d);
         let _ = fs::remove_dir_all(&remote);
+    }
+
+    #[test]
+    fn staging_branches_diffs_and_hunk_revert() {
+        let d = setup("stage");
+        fs::write(d.join("a.txt"), "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n").unwrap();
+        fs::write(d.join("b.txt"), "b\n").unwrap();
+        commit(&d, "base").unwrap();
+
+        fs::write(d.join("a.txt"), "ONE\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\nTWELVE\n").unwrap();
+        fs::write(d.join("b.txt"), "bee\n").unwrap();
+        stage(&d, "b.txt").unwrap();
+        let s = snapshot(&d, &[], 10);
+        assert!(s.changes.iter().any(|c| c.path == "b.txt" && c.staged));
+        assert!(s.changes.iter().any(|c| c.path == "a.txt" && !c.staged));
+        // With something staged, only that is committed.
+        commit(&d, "only b").unwrap();
+        let s = snapshot(&d, &[], 10);
+        assert_eq!(s.changes.len(), 1);
+        assert_eq!(s.changes[0].path, "a.txt");
+        unstage_all(&d, true).unwrap();
+
+        // Diff of a modified file has two hunks; revert the first one only.
+        let ch = s.changes[0].clone();
+        let diff = diff_file(&d, &ch, true).unwrap();
+        assert_eq!(diff.matches("\n@@ ").count(), 2, "{diff}");
+        let head_end = diff.find("\n@@ ").unwrap() + 1;
+        let header = &diff[..head_end];
+        let first_hunk_end = diff[head_end..].find("\n@@ ").map(|i| head_end + i + 1).unwrap();
+        let patch = format!("{header}{}", &diff[head_end..first_hunk_end]);
+        revert_hunk(&d, &patch).unwrap();
+        let now = fs::read_to_string(d.join("a.txt")).unwrap();
+        assert!(now.starts_with("1\n"), "first hunk reverted: {now}");
+        assert!(now.ends_with("TWELVE\n"), "second hunk kept: {now}");
+
+        // Branches.
+        create_branch(&d, "feature").unwrap();
+        assert!(create_branch(&d, "bad name").is_err());
+        let s = snapshot(&d, &[], 10);
+        assert_eq!(s.branch, "feature");
+        assert!(s.branches.contains(&"main".to_string()) && s.branches.contains(&"feature".to_string()));
+        commit(&d, "on feature").unwrap();
+        checkout(&d, "main").unwrap();
+        assert_eq!(snapshot(&d, &[], 10).branch, "main");
+        let head = snapshot(&d, &[], 10).commits[0].hash.clone();
+        let shown = show_commit(&d, &head).unwrap();
+        assert!(shown.contains("only b") && shown.contains("diff --git"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -62,6 +62,16 @@ pub fn all_commands() -> Vec<Cmd> {
         cmd("Refresh Explorer", "refresh", None, Action::RefreshExplorer),
         cmd("Keyboard Shortcuts", "keyboard", None, Action::Shortcuts),
         cmd("About Kiria", "info", None, Action::About),
+        cmd("Open Keyboard Shortcuts (keybindings.json)", "keyboard", None, Action::OpenKeybindings),
+        cmd("Export Markdown as HTML", "html", None, Action::ExportHtml),
+        cmd("Go to Line…", "arrow_forward", Some(topbar::SC_GOTO_LINE), Action::GoToLineDialog),
+        cmd("Go to Symbol…", "data_object", Some(topbar::SC_GOTO_SYMBOL), Action::GoToSymbol),
+        cmd("Format Document", "format_align_left", Some(topbar::SC_FORMAT), Action::FormatDocument),
+        cmd("Pin / Unpin Tab", "push_pin", None, Action::PinTab),
+        cmd("Reopen Closed Tab", "restore_page", Some(topbar::SC_REOPEN_TAB), Action::ReopenClosedTab),
+        cmd("Run", "play_arrow", Some(topbar::SC_RUN), Action::Run),
+        cmd("Stop", "stop", Some(topbar::SC_STOP), Action::StopRun),
+        cmd("New Terminal", "terminal", Some(topbar::SC_TERMINAL), Action::ToggleTerminal),
         cmd("Quit", "exit_to_app", Some(topbar::SC_QUIT), Action::Quit),
     ]
 }
@@ -118,6 +128,25 @@ fn results(query: &str, cmds: &[Cmd], files: &[PathBuf], root: Option<&Path>) ->
             out.push(Item::Cmd(cmd(&format!("Go to line {n}"), "arrow_forward", None, Action::GoToLine(n))));
         }
     }
+    // "@ name": symbols of the current file.
+    if let Some(rest) = q.strip_prefix('@') {
+        let rest = rest.trim();
+        let mut hits: Vec<(i32, Item)> = cmds
+            .iter()
+            .filter(|c| c.title.starts_with("@ "))
+            .filter_map(|c| {
+                let name = &c.title[2..];
+                if rest.is_empty() { Some((0, Item::Cmd(Cmd { title: name.to_string(), ..c.clone() }))) } else { score(rest, name).map(|s| (s, Item::Cmd(Cmd { title: name.to_string(), ..c.clone() }))) }
+            })
+            .collect();
+        if rest.is_empty() {
+            return hits.into_iter().map(|(_, i)| i).collect();
+        }
+        hits.sort_by_key(|(s, _)| *s);
+        return hits.into_iter().map(|(_, i)| i).collect();
+    }
+    let cmds: Vec<Cmd> = cmds.iter().filter(|c| !c.title.starts_with("@ ")).cloned().collect();
+    let cmds = &cmds[..];
     if q.is_empty() {
         out.extend(cmds.iter().cloned().map(Item::Cmd));
         return out;
