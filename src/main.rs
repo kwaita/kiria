@@ -5,6 +5,8 @@ mod app;
 mod diff;
 mod diffview;
 mod diagnostics;
+mod debugger;
+mod discord;
 mod docs;
 mod editing;
 mod emmet;
@@ -16,8 +18,10 @@ mod git;
 mod gitview;
 mod highlight;
 mod layout;
+mod lsp;
 mod md;
 mod mdutil;
+mod merge;
 mod media;
 mod palette;
 mod panel;
@@ -28,6 +32,7 @@ mod symbols;
 mod terminal;
 mod theme;
 mod topbar;
+mod workspace_search;
 
 use eframe::egui;
 

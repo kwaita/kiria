@@ -18,8 +18,12 @@ use egui_material3::{
 };
 
 use crate::docs::{Doc, Jump};
+use crate::debugger::{self, Debugger};
+use crate::discord::Presence;
 use crate::editing;
 use crate::layout::{self, Node, PaneId, Tab, Zone};
+use crate::lsp::{self, LspManager};
+use crate::merge;
 use crate::md;
 use crate::editor::{self, EditCommand};
 use crate::explorer::Explorer;
@@ -36,6 +40,7 @@ use crate::terminal::{TermAct, Terminal};
 use crate::gitview::{self, GitAct, GitState, OpDone, Touched};
 use crate::palette::{self, PaletteState};
 use crate::search::{SearchState, Target};
+use crate::workspace_search::{self, WorkspaceSearch};
 use crate::storage::{self, Session, SessionDoc, Settings, WindowState};
 use crate::theme;
 use crate::topbar::{self, Action, Menu};
@@ -74,12 +79,42 @@ struct Prompt {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SideTab {
     Explorer,
+    Search,
+    Debug,
     Git,
 }
 
 struct DragTab {
     tab: Tab,
     from: PaneId,
+}
+
+#[derive(Clone, Copy)]
+enum LspRequestKind {
+    Completion,
+    Hover,
+    Definition,
+    References,
+    Format,
+}
+
+struct LspRequestContext {
+    kind: LspRequestKind,
+    doc_id: u64,
+    start: usize,
+    end: usize,
+}
+
+struct CompletionItem {
+    label: String,
+    insert: String,
+}
+
+struct CompletionPopup {
+    doc_id: u64,
+    start: usize,
+    end: usize,
+    items: Vec<CompletionItem>,
 }
 
 enum Dialog {
@@ -139,6 +174,7 @@ pub struct App {
     next_doc_id: u64,
     untitled_counter: u32,
     search: SearchState,
+    workspace_search: WorkspaceSearch,
     find: FindState,
     open_menu: Option<Menu>,
     pending_cmd: Option<EditCommand>,
@@ -158,6 +194,13 @@ pub struct App {
     panes: layout::Layout,
     side_tab: SideTab,
     git: GitState,
+    debugger: Debugger,
+    discord_rpc: Option<Presence>,
+    lsp: LspManager,
+    lsp_requests: HashMap<(PathBuf, crate::highlight::Lang, u64), LspRequestContext>,
+    lsp_completion: Option<CompletionPopup>,
+    lsp_info: Option<String>,
+    lsp_diagnostic_count: usize,
     media: Vec<Media>,
     panels: Vec<Panel>,
     /// Documents whose tab is pinned (kept in front, not closable by accident).
@@ -206,6 +249,7 @@ impl App {
             next_doc_id: 1,
             untitled_counter: 0,
             search: SearchState::default(),
+            workspace_search: WorkspaceSearch::default(),
             find: FindState::default(),
             open_menu: None,
             pending_cmd: None,
@@ -224,6 +268,13 @@ impl App {
             panes: layout::Layout::new(),
             side_tab: SideTab::Explorer,
             git: GitState::new(),
+            debugger: Debugger::default(),
+            discord_rpc: None,
+            lsp: LspManager::default(),
+            lsp_requests: HashMap::new(),
+            lsp_completion: None,
+            lsp_info: None,
+            lsp_diagnostic_count: 0,
             media: Vec::new(),
             panels: Vec::new(),
             pinned: Default::default(),
@@ -930,6 +981,7 @@ impl App {
     fn git_act(&mut self, ctx: &egui::Context, act: GitAct) {
         match act {
             GitAct::Open(p) => self.open_path(&p),
+            GitAct::Resolve(change) => self.open_merge(&change),
             GitAct::Refresh => self.git.poke(),
             GitAct::Diff(ch) => self.open_diff(diffview::Source::File(ch)),
             GitAct::OpenCommit(c) => {
@@ -1099,6 +1151,66 @@ impl App {
                     clear_message: false,
                 });
             }
+        }
+    }
+
+    fn open_merge(&mut self, change: &git::Change) {
+        let Some(root) = self.git.root().map(Path::to_path_buf) else { return };
+        let path = root.join(&change.path);
+        if let Some(id) = self.panels.iter().find_map(|p| match p {
+            Panel::Merge(m) if m.path == path => Some(m.id),
+            _ => None,
+        }) {
+            self.show_panel(id);
+            return;
+        }
+        let source = self
+            .docs
+            .iter()
+            .find(|d| d.path.as_deref() == Some(path.as_path()))
+            .map(|d| Ok(d.text.clone()))
+            .unwrap_or_else(|| fs::read_to_string(&path));
+        match source {
+            Ok(text) => {
+                let id = self.alloc_id();
+                match merge::MergeView::parse(id, path.clone(), &text) {
+                    Ok(view) => {
+                        self.panels.push(Panel::Merge(view));
+                        self.show_panel(id);
+                    }
+                    Err(error) => self.say(format!("Could not open merge conflict: {error}")),
+                }
+            }
+            Err(error) => self.say(format!("Could not open merge conflict: {error}")),
+        }
+    }
+
+    fn apply_merge(&mut self, id: u64, text: String) {
+        let Some(path) = self.panels.iter().find_map(|p| match p {
+            Panel::Merge(m) if m.id == id => Some(m.path.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let saved = if let Some(index) = self.docs.iter().position(|d| d.path.as_deref() == Some(path.as_path())) {
+            self.docs[index].text = text;
+            self.docs[index].touch();
+            self.save_doc(index)
+        } else {
+            match fs::write(&path, text) {
+                Ok(()) => {
+                    self.git.poke();
+                    true
+                }
+                Err(e) => {
+                    self.say(format!("Could not apply merge resolution: {e}"));
+                    false
+                }
+            }
+        };
+        if saved {
+            self.close_panel(id);
+            self.explorer.refresh();
         }
     }
 
@@ -1360,6 +1472,18 @@ impl App {
                 }
             }
             Action::Run => self.run_project(ctx),
+            Action::LspCompletion => self.lsp_action(LspRequestKind::Completion),
+            Action::LspHover => self.lsp_action(LspRequestKind::Hover),
+            Action::LspDefinition => self.lsp_action(LspRequestKind::Definition),
+            Action::LspReferences => self.lsp_action(LspRequestKind::References),
+            Action::LspFormat => self.lsp_action(LspRequestKind::Format),
+            Action::DebugStart => self.debugger_action(debugger::Action::Start),
+            Action::DebugContinue => self.debugger_action(debugger::Action::Continue),
+            Action::DebugStop => self.debugger_action(debugger::Action::Stop),
+            Action::DebugStepOver => self.debugger_action(debugger::Action::StepOver),
+            Action::DebugStepInto => self.debugger_action(debugger::Action::StepInto),
+            Action::DebugStepOut => self.debugger_action(debugger::Action::StepOut),
+            Action::DebugToggleBreakpoint => self.debugger_action(debugger::Action::ToggleBreakpoint(self.cursor_info.0)),
             Action::StopRun => {
                 let id = self.run_terminal;
                 if let Some(Panel::Term(t)) = self.panels.iter_mut().find(|p| Some(p.id()) == id) {
@@ -1589,6 +1713,9 @@ impl App {
             (topbar::SC_LIVE_PREVIEW, Action::LivePreview),
             (topbar::SC_GOTO_LINE, Action::GoToLineDialog),
             (topbar::SC_GOTO_SYMBOL, Action::GoToSymbol),
+            (topbar::SC_COMPLETION, Action::LspCompletion),
+            (topbar::SC_LSP_DEFINITION, Action::LspDefinition),
+            (topbar::SC_LSP_REFERENCES, Action::LspReferences),
             (topbar::SC_REOPEN_TAB, Action::ReopenClosedTab),
             (topbar::SC_FORMAT, Action::FormatDocument),
             (topbar::SC_RUN, Action::Run),
@@ -1739,9 +1866,411 @@ fn display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+fn word_start(text: &str, cursor: usize) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = cursor.min(chars.len());
+    while start > 0 && (chars[start - 1].is_alphanumeric() || chars[start - 1] == '_') {
+        start -= 1;
+    }
+    start
+}
+
+fn char_to_byte(text: &str, idx: usize) -> usize {
+    text.char_indices().nth(idx).map_or(text.len(), |(byte, _)| byte)
+}
+
+fn lsp_position_to_byte(text: &str, pos: &serde_json::Value) -> Option<usize> {
+    let line = pos.get("line")?.as_u64()? as usize;
+    let units = pos.get("character")?.as_u64()? as usize;
+    let mut start = 0usize;
+    for _ in 0..line {
+        start = text[start..].find('\n')? + start + 1;
+    }
+    let end = text[start..].find('\n').map_or(text.len(), |n| start + n);
+    let mut count = 0usize;
+    for (offset, ch) in text[start..end].char_indices() {
+        let next = count + ch.len_utf16();
+        if units < next {
+            return Some(start + offset);
+        }
+        count = next;
+    }
+    Some(end)
+}
+
+fn lsp_position_to_char(text: &str, pos: &serde_json::Value) -> usize {
+    let Some(byte) = lsp_position_to_byte(text, pos) else { return 0 };
+    text[..byte].chars().count()
+}
+
+fn lsp_content_text(value: &serde_json::Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_owned();
+    }
+    if let Some(text) = value.get("value").and_then(serde_json::Value::as_str) {
+        return text.to_owned();
+    }
+    value
+        .as_array()
+        .map(|items| items.iter().map(lsp_content_text).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default()
+}
+
 // ----------------------------------------------------------------- UI pieces
 
 impl App {
+    fn lsp_action(&mut self, kind: LspRequestKind) {
+        if !self.settings.lsp_enabled {
+            self.say("Language server support is disabled in Settings.");
+            return;
+        }
+        let Some(tab) = self.panes.active_tab() else {
+            self.say("Open a code file first.");
+            return;
+        };
+        let Some(doc) = self.docs.iter().find(|d| d.id == tab.doc_id()) else {
+            self.say("Open a code file first.");
+            return;
+        };
+        let Some(path) = doc.path.clone() else {
+            self.say("Save this file before using language server features.");
+            return;
+        };
+        let root = self
+            .explorer
+            .root
+            .clone()
+            .or_else(|| path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let lang = doc.lang;
+        let doc_id = doc.id;
+        let cursor = doc.cursor_char.min(doc.text.chars().count());
+        self.lsp.sync_document(
+            &root,
+            &path,
+            lang,
+            &doc.text,
+            doc.rev,
+            &self.settings.lsp_server_command,
+        );
+
+        let (method, params, request_kind, start, end) = match kind {
+            LspRequestKind::Completion => {
+                let start = word_start(&doc.text, cursor);
+                (
+                    "textDocument/completion",
+                    lsp::text_document_position(&path, &doc.text, cursor),
+                    kind,
+                    start,
+                    cursor,
+                )
+            }
+            LspRequestKind::Hover => (
+                "textDocument/hover",
+                lsp::text_document_position(&path, &doc.text, cursor),
+                kind,
+                cursor,
+                cursor,
+            ),
+            LspRequestKind::Definition => (
+                "textDocument/definition",
+                lsp::text_document_position(&path, &doc.text, cursor),
+                kind,
+                cursor,
+                cursor,
+            ),
+            LspRequestKind::References => {
+                let mut params = lsp::text_document_position(&path, &doc.text, cursor);
+                params["context"] = serde_json::json!({"includeDeclaration": true});
+                ("textDocument/references", params, kind, cursor, cursor)
+            }
+            LspRequestKind::Format => (
+                "textDocument/formatting",
+                serde_json::json!({
+                    "textDocument": {"uri": lsp::file_uri(&path)},
+                    "options": {
+                        "tabSize": self.settings.tab_width,
+                        "insertSpaces": self.settings.tab_spaces
+                    }
+                }),
+                kind,
+                cursor,
+                cursor,
+            ),
+        };
+        match self.lsp.request(&root, lang, method, params) {
+            Ok(id) => {
+                self.lsp_requests.insert(
+                    (root, lang, id),
+                    LspRequestContext { kind: request_kind, doc_id, start, end },
+                );
+            }
+            Err(error) => self.say(error),
+        }
+    }
+
+    fn lsp_tick(&mut self) {
+        for event in self.lsp.poll() {
+            if event.method.as_deref() == Some("textDocument/publishDiagnostics") {
+                self.lsp_diagnostic_count = event
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("diagnostics"))
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(0, Vec::len);
+                continue;
+            }
+            let Some(id) = event.id else { continue };
+            let Some(context) = self.lsp_requests.remove(&(event.root.clone(), event.lang, id)) else { continue };
+            if let Some(error) = event.error {
+                self.say(format!("Language server: {error}"));
+                continue;
+            }
+            let result = event.result.unwrap_or(serde_json::Value::Null);
+            match context.kind {
+                LspRequestKind::Completion => {
+                    let items = result
+                        .as_array()
+                        .or_else(|| result.get("items").and_then(serde_json::Value::as_array))
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| {
+                                    let label = item.get("label")?.as_str()?.to_owned();
+                                    let insert = item
+                                        .get("textEdit")
+                                        .and_then(|edit| edit.get("newText"))
+                                        .and_then(serde_json::Value::as_str)
+                                        .or_else(|| item.get("insertText").and_then(serde_json::Value::as_str))
+                                        .unwrap_or(&label)
+                                        .to_owned();
+                                    Some(CompletionItem { label, insert })
+                                })
+                                .take(100)
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    if !items.is_empty() {
+                        self.lsp_completion = Some(CompletionPopup {
+                            doc_id: context.doc_id,
+                            start: context.start,
+                            end: context.end,
+                            items,
+                        });
+                    } else {
+                        self.say("No language server completions.");
+                    }
+                }
+                LspRequestKind::Hover => {
+                    let text = result
+                        .get("contents")
+                        .map(lsp_content_text)
+                        .unwrap_or_default();
+                    self.lsp_info = (!text.trim().is_empty()).then_some(text);
+                }
+                LspRequestKind::Definition => {
+                    if let Some(location) = result.as_array().and_then(|a| a.first()).or(Some(&result)) {
+                        if let Some(uri) = location.get("uri").or_else(|| location.get("targetUri")).and_then(serde_json::Value::as_str) {
+                            let range = location
+                                .get("targetSelectionRange")
+                                .or_else(|| location.get("range"));
+                            if let Some(path) = lsp::path_from_uri(uri) {
+                                let pos = range.and_then(|r| r.get("start")).cloned();
+                                self.open_path(&path);
+                                if let Some(index) = self.docs.iter().position(|d| d.path.as_deref() == Some(path.as_path())) {
+                                    let cursor = pos
+                                        .as_ref()
+                                        .map(|p| lsp_position_to_char(&self.docs[index].text, p))
+                                        .unwrap_or(0);
+                                    self.docs[index].jump = Some(Jump {
+                                        start: cursor,
+                                        end: cursor,
+                                        select: true,
+                                        focus: true,
+                                    });
+                                }
+                            }
+                        } else {
+                            self.say("No definition found.");
+                        }
+                    }
+                }
+                LspRequestKind::References => {
+                    let count = result.as_array().map_or(0, Vec::len);
+                    self.say(format!("{count} reference{}", if count == 1 { "" } else { "s" }));
+                }
+                LspRequestKind::Format => {
+                    if let Some(edits) = result.as_array() {
+                        if let Some(index) = self.docs.iter().position(|d| d.id == context.doc_id) {
+                            let text = &self.docs[index].text;
+                            let mut edits: Vec<_> = edits
+                                .iter()
+                                .filter_map(|edit| {
+                                    let range = edit.get("range")?;
+                                    let start = lsp_position_to_byte(text, range.get("start")?)?;
+                                    let end = lsp_position_to_byte(text, range.get("end")?)?;
+                                    let replacement = edit.get("newText")?.as_str()?.to_owned();
+                                    Some((start, end, replacement))
+                                })
+                                .collect();
+                            edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+                            for (start, end, replacement) in edits {
+                                self.docs[index].text.replace_range(start..end, &replacement);
+                            }
+                            self.docs[index].touch();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn discord_tick(&mut self) {
+        if !self.settings.discord_rpc {
+            self.discord_rpc = None;
+            return;
+        }
+        let doc = self
+            .panes
+            .active_tab()
+            .and_then(|tab| self.docs.iter().find(|d| d.id == tab.doc_id()))
+            .or_else(|| self.docs.get(self.active));
+        let workspace = self
+            .explorer
+            .root
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "No workspace".into());
+        let (file, language) = doc
+            .map(|d| (d.name(), d.lang.name().to_owned()))
+            .unwrap_or_else(|| ("".into(), "Plain Text".into()));
+        let presence = self.discord_rpc.get_or_insert_with(Presence::new);
+        presence.update(&workspace, &file, &language);
+        let error = presence.poll_error();
+        if let Some(error) = error {
+            self.say(error);
+        }
+    }
+
+    fn completion_ui(&mut self, ctx: &egui::Context) {
+        let Some(popup) = self.lsp_completion.take() else { return };
+        let mut open = true;
+        let mut chosen = None;
+        egui::Window::new("Completions")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(420.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(280.0).show(ui, |ui| {
+                    for item in popup.items.iter().take(40) {
+                        if ui.selectable_label(false, &item.label).clicked() {
+                            chosen = Some(item.insert.clone());
+                        }
+                    }
+                });
+            });
+        if let Some(insert) = chosen {
+            if let Some(index) = self.docs.iter().position(|d| d.id == popup.doc_id) {
+                let text = &mut self.docs[index].text;
+                let start = char_to_byte(text, popup.start);
+                let end = char_to_byte(text, popup.end);
+                if start <= end {
+                    text.replace_range(start..end, &insert);
+                    let cursor = popup.start + insert.chars().count();
+                    self.docs[index].touch();
+                    self.docs[index].jump = Some(Jump { start: cursor, end: cursor, select: true, focus: true });
+                }
+            }
+        } else if open {
+            self.lsp_completion = Some(popup);
+        }
+    }
+
+    fn workspace_search_action(&mut self, action: workspace_search::Action) {
+        match action {
+            workspace_search::Action::Open(path) => self.open_path(&path),
+            workspace_search::Action::Ignore(hit) => self.workspace_search.ignore(&hit),
+            workspace_search::Action::Replace(hit) => {
+                let replacement = self.workspace_search.replacement.clone();
+                if let Some(index) = self.docs.iter().position(|d| d.path.as_deref() == Some(hit.path.as_path())) {
+                    if self.docs[index].text.get(hit.start..hit.end) != Some(hit.matched.as_str()) {
+                        self.say("That search result is out of date; refresh the search and try again.");
+                    } else {
+                        let was_dirty = self.docs[index].dirty;
+                        self.docs[index].text.replace_range(hit.start..hit.end, &replacement);
+                        self.docs[index].touch();
+                        if !was_dirty {
+                            self.save_doc(index);
+                        }
+                        self.workspace_search.remove(&hit);
+                        self.workspace_search.clear_ignored_for(&hit.path);
+                    }
+                } else {
+                    match fs::read_to_string(&hit.path) {
+                        Ok(mut text) if text.get(hit.start..hit.end) == Some(hit.matched.as_str()) => {
+                            text.replace_range(hit.start..hit.end, &replacement);
+                            match fs::write(&hit.path, text) {
+                                Ok(()) => {
+                                    self.git.poke();
+                                    self.workspace_search.remove(&hit);
+                                    self.workspace_search.clear_ignored_for(&hit.path);
+                                }
+                                Err(e) => self.say(format!("Could not replace in {}: {e}", display_name(&hit.path))),
+                            }
+                        }
+                        Ok(_) => self.say("That search result is out of date; refresh the search and try again."),
+                        Err(e) => self.say(format!("Could not read {}: {e}", display_name(&hit.path))),
+                    }
+                }
+                self.workspace_search.request_scan(
+                    self.explorer.root.clone(),
+                    &self.explorer.files,
+                    &self.docs,
+                    true,
+                );
+            }
+        }
+    }
+
+    fn debugger_action(&mut self, action: debugger::Action) {
+        if matches!(action, debugger::Action::Start) {
+            let Some(tab) = self.panes.active_tab() else {
+                self.say("Open a runnable source file before starting the debugger.");
+                return;
+            };
+            let Some(doc) = self.docs.iter().find(|d| d.id == tab.doc_id()) else {
+                self.say("Open a runnable source file before starting the debugger.");
+                return;
+            };
+            let Some(path) = doc.path.clone() else {
+                self.say("Save this file before starting the debugger.");
+                return;
+            };
+            let root = self
+                .explorer
+                .root
+                .clone()
+                .or_else(|| path.parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| PathBuf::from("."));
+            if let Err(error) = self.debugger.start(
+                &self.settings.debug_adapter_command,
+                &self.settings.debug_launch_config,
+                &root,
+                &path,
+                doc.lang,
+            ) {
+                self.say(error);
+            }
+            return;
+        }
+        let line = self.cursor_info.0;
+        if let Err(error) = self.debugger.action(action, line) {
+            self.say(error);
+        }
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let mut actions: Vec<Action> = Vec::new();
@@ -1755,6 +2284,8 @@ impl App {
                 ui.add_space(4.0);
                 for (tab, icon, tip) in [
                     (SideTab::Explorer, "folder", "Explorer"),
+                    (SideTab::Search, "search", "Search and Replace"),
+                    (SideTab::Debug, "bug_report", "Run and Debug"),
                     (SideTab::Git, "fork_right", "Source Control (Git)"),
                 ] {
                     let (rect, resp) = ui.allocate_exact_size(vec2(42.0, 34.0), Sense::click());
@@ -1808,6 +2339,39 @@ impl App {
             let acts = gitview::ui(ui, &mut self.git, has_dir);
             for a in acts {
                 self.git_act(&ctx, a);
+            }
+            return;
+        }
+
+        if self.side_tab == SideTab::Debug {
+            let actions = self.debugger.ui(ui, self.cursor_info.0);
+            for action in actions {
+                self.debugger_action(action);
+            }
+            return;
+        }
+
+        if self.side_tab == SideTab::Search {
+            if self.explorer.root.is_none() {
+                ui.add_space(24.0);
+                ui.vertical_centered(|ui| {
+                    ui.label("Open a folder to search its files.");
+                });
+                return;
+            }
+            self.workspace_search.poll();
+            let (search_actions, rescan) = self.workspace_search.show(ui);
+            self.workspace_search.request_scan(
+                self.explorer.root.clone(),
+                &self.explorer.files,
+                &self.docs,
+                rescan,
+            );
+            if self.workspace_search.scanning {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            for action in search_actions {
+                self.workspace_search_action(action);
             }
             return;
         }
@@ -2247,6 +2811,21 @@ impl App {
         if out.changed {
             doc.touch();
         }
+        if self.settings.lsp_enabled {
+            if let (Some(path), Some(root)) = (
+                doc.path.as_deref(),
+                self.explorer.root.as_deref().or_else(|| doc.path.as_deref().and_then(Path::parent)),
+            ) {
+                self.lsp.sync_document(
+                    root,
+                    path,
+                    doc.lang,
+                    &doc.text,
+                    doc.rev,
+                    &self.settings.lsp_server_command,
+                );
+            }
+        }
         let notice = doc.notice.take();
         if let Some(n) = notice {
             self.say(n);
@@ -2284,9 +2863,21 @@ impl App {
             }
             return;
         }
+        let merge_action = match &mut self.panels[i] {
+            Panel::Merge(m) => Some(m.ui(ui)),
+            _ => None,
+        };
+        if let Some(action) = merge_action {
+            match action {
+                Some(merge::Action::Apply(text)) => self.apply_merge(id, text),
+                Some(merge::Action::Close) => self.pending_close.push(Tab::Panel(id)),
+                None => {}
+            }
+            return;
+        }
         let act = match &mut self.panels[i] {
             Panel::Diff(d) => d.ui(ui),
-            Panel::Term(_) => None,
+            Panel::Merge(_) | Panel::Term(_) => None,
         };
         match act {
             Some(DiffAct::Reload) => self.reload_diff(id),
@@ -2886,7 +3477,11 @@ impl App {
             }
             if let Some(Tab::Panel(id)) = self.panes.active_tab() {
                 if let Some(p) = self.panels.iter().find(|p| p.id() == id) {
-                    let kind = if matches!(p, Panel::Term(_)) { "Terminal" } else { "Diff" };
+                    let kind = match p {
+                        Panel::Term(_) => "Terminal",
+                        Panel::Merge(_) => "Merge",
+                        Panel::Diff(_) => "Diff",
+                    };
                     ui.label(txt(p.title(), strong));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(6.0);
@@ -2938,6 +3533,16 @@ impl App {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
+                if self.lsp_diagnostic_count > 0 {
+                    ui.label(txt(format!("{} LSP issues", self.lsp_diagnostic_count), Color32::from_rgb(0xE5, 0x39, 0x35)));
+                }
+                if let Some(info) = &self.lsp_info {
+                    ui.label(txt("LSP hover".into(), theme::color(&ctx, ColorRole::Primary)))
+                        .on_hover_text(info);
+                }
+                if let Some(status) = &self.lsp.status {
+                    ui.label(txt(status.clone(), muted));
+                }
                 if doc.dirty {
                     ui.label(txt("● Unsaved".into(), theme::color(&ctx, ColorRole::Primary)));
                 } else if doc.path.is_some() {
@@ -3188,6 +3793,32 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings, tab: &mut SettingsTab) {
                         );
                     }
                     SettingsTab::Languages => {
+                        section(ui, "Language server protocol");
+                        ui.add(egui_material3::switch(&mut s.lsp_enabled).text("Enable LSP features"));
+                        hint(ui, "Completion, hover, navigation, references, formatting and live diagnostics. Kiria detects common servers such as rust-analyzer and typescript-language-server when installed.");
+                        ui.label("Optional custom server command (arguments separated by spaces)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut s.lsp_server_command)
+                                .hint_text("Leave blank to auto-detect by language")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(18.0);
+                        section(ui, "Debug adapter protocol");
+                        ui.label("Adapter command (blank uses lldb-dap for Rust or debugpy for Python)");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut s.debug_adapter_command)
+                                .hint_text("e.g. lldb-dap or python3 -m debugpy.adapter")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.label("Optional launch arguments as JSON");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut s.debug_launch_config)
+                                .hint_text(r#"{"args": [], "stopOnEntry": true}"#)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                        hint(ui, "The default launch config supplies the active file and workspace folder. Use ${file} and ${workspaceFolder} in custom values.");
+                        ui.add_space(18.0);
                         section(ui, "Syntax errors");
                         ui.add(egui_material3::switch(&mut s.show_diagnostics).text("Wavy red lines under invalid syntax"));
                         hint(ui, "HTML, CSS, JavaScript, Python and JSON. Hover a line to read the problem; the caret's problem also shows in the status bar.");
@@ -3238,6 +3869,10 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings, tab: &mut SettingsTab) {
                         hint(ui, "Images (PNG, JPEG, GIF, WebP, BMP, ICO, SVG) and audio (MP3, WAV, OGG, FLAC, AAC) open in their own tab. Ctrl + scroll zooms an image.");
                     }
                     SettingsTab::Files => {
+                        section(ui, "Discord Rich Presence");
+                        ui.add(egui_material3::switch(&mut s.discord_rpc).text("Share my current workspace and file with Discord"));
+                        hint(ui, "Opt-in and disabled by default. Shares the workspace name, active filename, and language through Discord's local IPC connection. No custom images are used.");
+                        ui.add_space(18.0);
                         section(ui, "Autosave");
                         ui.add(egui_material3::switch(&mut s.autosave).text("Save files automatically"));
                         ui.add_space(8.0);
@@ -3873,6 +4508,13 @@ impl eframe::App for App {
         }
 
         self.git_tick(&ctx);
+        self.debugger.poll();
+        self.discord_tick();
+        if !self.settings.lsp_enabled {
+            self.lsp.clear();
+        } else {
+            self.lsp_tick();
+        }
 
         // One highlighted row in the explorer: the file of the active tab.
         let ap = self.active_path();
@@ -3921,6 +4563,7 @@ impl eframe::App for App {
         if let Some(d) = self.dialog.take() {
             self.dialog = self.show_dialog(&ctx, d);
         }
+        self.completion_ui(&ctx);
         self.toast_ui(&ctx);
 
         self.background_work();

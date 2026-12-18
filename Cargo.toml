@@ -25,6 +25,7 @@ toml = "0.8"
 vt100 = "0.15"
 rodio = { version = "=0.21.1", default-features = true }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
+discord-rich-presence = "1.1"
 
 [features]
 # Load http(s) images in Markdown previews (needs a C toolchain + cmake to build).

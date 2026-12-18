@@ -82,6 +82,12 @@ pub struct Settings {
     pub recent_folders: Vec<String>,
     pub html_emmet: bool,
     pub show_status_bar: bool,
+    pub lsp_enabled: bool,
+    /// Optional command and arguments used instead of the detected LSP server.
+    pub lsp_server_command: String,
+    pub debug_adapter_command: String,
+    pub debug_launch_config: String,
+    pub discord_rpc: bool,
 }
 
 impl Default for Settings {
@@ -122,6 +128,11 @@ impl Default for Settings {
             recent_folders: Vec::new(),
             html_emmet: true,
             show_status_bar: true,
+            lsp_enabled: true,
+            lsp_server_command: String::new(),
+            debug_adapter_command: String::new(),
+            debug_launch_config: String::new(),
+            discord_rpc: false,
         }
     }
 }

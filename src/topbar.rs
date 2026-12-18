@@ -39,6 +39,9 @@ pub const SC_LIVE_PREVIEW: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers { alt: true, command: true, ..Modifiers::NONE }, Key::M);
 pub const SC_GOTO_LINE: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::G);
 pub const SC_GOTO_SYMBOL: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::O);
+pub const SC_COMPLETION: KeyboardShortcut = KeyboardShortcut::new(CMD, Key::Space);
+pub const SC_LSP_DEFINITION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F12);
+pub const SC_LSP_REFERENCES: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::F12);
 pub const SC_REOPEN_TAB: KeyboardShortcut = KeyboardShortcut::new(CMD_SHIFT, Key::T);
 pub const SC_FORMAT: KeyboardShortcut = KeyboardShortcut::new(Modifiers { alt: true, shift: true, ..Modifiers::NONE }, Key::F);
 pub const SC_RUN: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F5);
@@ -97,6 +100,18 @@ pub enum Action {
     OpenHit(usize),
     /// Enter was pressed in the search field: search the whole folder.
     SearchProject,
+    LspCompletion,
+    LspHover,
+    LspDefinition,
+    LspReferences,
+    LspFormat,
+    DebugStart,
+    DebugContinue,
+    DebugStop,
+    DebugStepOver,
+    DebugStepInto,
+    DebugStepOut,
+    DebugToggleBreakpoint,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

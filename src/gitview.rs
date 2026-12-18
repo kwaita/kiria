@@ -19,6 +19,7 @@ const RED: Color32 = Color32::from_rgb(0xE5, 0x39, 0x35);
 #[derive(Clone, Debug)]
 pub enum GitAct {
     Open(PathBuf),
+    Resolve(Change),
     DiscardFile(Change),
     DiscardAll,
     /// Show the diff of a changed file.
@@ -600,7 +601,11 @@ fn change_row(ui: &mut egui::Ui, root: &Path, ch: &Change, idle: bool, acts: &mu
     if hovered && idle {
         // [open file] [stage / unstage] [discard]
         let specs: [(&str, &str, f32); 3] = [
-            ("file_open", "Open file", 100.0),
+            (
+                if ch.kind == ChangeKind::Conflict { "merge_type" } else { "file_open" },
+                if ch.kind == ChangeKind::Conflict { "Resolve conflict" } else { "Open file" },
+                100.0,
+            ),
             (if ch.staged { "remove" } else { "add" }, if ch.staged { "Unstage" } else { "Stage" }, 74.0),
             ("undo", "Discard changes", 48.0),
         ];
@@ -622,6 +627,7 @@ fn change_row(ui: &mut egui::Ui, root: &Path, ch: &Change, idle: bool, acts: &mu
             );
             if rr.on_hover_text(*tip).clicked() {
                 match i {
+                    0 if ch.kind == ChangeKind::Conflict => acts.push(GitAct::Resolve(ch.clone())),
                     0 => acts.push(GitAct::Open(root.join(&ch.path))),
                     1 if ch.staged => acts.push(GitAct::Unstage(ch.clone())),
                     1 => acts.push(GitAct::Stage(ch.clone())),
@@ -643,6 +649,10 @@ fn change_row(ui: &mut egui::Ui, root: &Path, ch: &Change, idle: bool, acts: &mu
         }
     ));
     if resp.clicked() {
-        acts.push(GitAct::Diff(ch.clone()));
+        if ch.kind == ChangeKind::Conflict {
+            acts.push(GitAct::Resolve(ch.clone()));
+        } else {
+            acts.push(GitAct::Diff(ch.clone()));
+        }
     }
 }
