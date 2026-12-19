@@ -200,7 +200,7 @@ pub struct App {
     lsp_requests: HashMap<(PathBuf, crate::highlight::Lang, u64), LspRequestContext>,
     lsp_completion: Option<CompletionPopup>,
     lsp_info: Option<String>,
-    lsp_diagnostic_count: usize,
+    lsp_diagnostics: Vec<String>,
     media: Vec<Media>,
     panels: Vec<Panel>,
     /// Documents whose tab is pinned (kept in front, not closable by accident).
@@ -253,6 +253,55 @@ fn apply_search_replacements(
     Some(updated)
 }
 
+fn format_lsp_diagnostic(diagnostic: &serde_json::Value) -> Option<String> {
+    let message = diagnostic.get("message")?.as_str()?;
+    let mut details = Vec::new();
+
+    if let Some(severity) = diagnostic.get("severity").and_then(serde_json::Value::as_u64) {
+        let label = match severity {
+            1 => "Error",
+            2 => "Warning",
+            3 => "Information",
+            4 => "Hint",
+            _ => "Diagnostic",
+        };
+        details.push(label.to_owned());
+    }
+
+    if let Some(start) = diagnostic
+        .get("range")
+        .and_then(|range| range.get("start"))
+    {
+        if let (Some(line), Some(character)) = (
+            start.get("line").and_then(serde_json::Value::as_u64),
+            start.get("character").and_then(serde_json::Value::as_u64),
+        ) {
+            details.push(format!(
+                "{}:{}",
+                line.saturating_add(1),
+                character.saturating_add(1)
+            ));
+        }
+    }
+
+    if let Some(source) = diagnostic.get("source").and_then(serde_json::Value::as_str) {
+        details.push(source.to_owned());
+    }
+    if let Some(code) = diagnostic.get("code").filter(|code| !code.is_null()) {
+        details.push(
+            code.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| code.to_string()),
+        );
+    }
+
+    if details.is_empty() {
+        Some(message.to_owned())
+    } else {
+        Some(format!("[{}] {message}", details.join(" · ")))
+    }
+}
+
 impl App {
     pub fn new(
         settings: Settings,
@@ -294,7 +343,7 @@ impl App {
             lsp_requests: HashMap::new(),
             lsp_completion: None,
             lsp_info: None,
-            lsp_diagnostic_count: 0,
+            lsp_diagnostics: Vec::new(),
             media: Vec::new(),
             panels: Vec::new(),
             pinned: Default::default(),
@@ -2007,12 +2056,18 @@ impl App {
     fn lsp_tick(&mut self) {
         for event in self.lsp.poll() {
             if event.method.as_deref() == Some("textDocument/publishDiagnostics") {
-                self.lsp_diagnostic_count = event
+                self.lsp_diagnostics = event
                     .params
                     .as_ref()
                     .and_then(|p| p.get("diagnostics"))
                     .and_then(serde_json::Value::as_array)
-                    .map_or(0, Vec::len);
+                    .map(|diagnostics| {
+                        diagnostics
+                            .iter()
+                            .filter_map(format_lsp_diagnostic)
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 continue;
             }
             let Some(id) = event.id else { continue };
@@ -3582,8 +3637,9 @@ impl App {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
-                if self.lsp_diagnostic_count > 0 {
-                    ui.label(txt(format!("{} LSP issues", self.lsp_diagnostic_count), Color32::from_rgb(0xE5, 0x39, 0x35)));
+                if !self.lsp_diagnostics.is_empty() {
+                    ui.label(txt(format!("{} LSP issues", self.lsp_diagnostics.len()), Color32::from_rgb(0xE5, 0x39, 0x35)))
+                        .on_hover_text(self.lsp_diagnostics.join("\n"));
                 }
                 if let Some(info) = &self.lsp_info {
                     ui.label(txt("LSP hover".into(), theme::color(&ctx, ColorRole::Primary)))
