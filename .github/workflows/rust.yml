@@ -36,6 +36,7 @@ jobs:
         include:
           - { os: windows-latest, name: windows-x64, bin: kiria.exe }
           - { os: ubuntu-22.04,   name: linux-x64,   bin: kiria }
+          - { os: ubuntu-22.04-arm, name: linux-arm64, bin: kiria }
           - { os: macos-15,   name: macos-arm64, bin: kiria }
           - { os: macos-15-intel,       name: macos-x64,   bin: kiria }
     runs-on: ${{ matrix.os }}
