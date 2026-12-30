@@ -211,9 +211,12 @@ fn clock(d: Duration) -> String {
 
 // ------------------------------------------------------------------- tab
 
+/// A decoded picture and its original size.
+type Decoded = Result<(egui::ColorImage, (u32, u32)), String>;
+
 enum Raster {
     Idle,
-    Loading(Receiver<Result<(egui::ColorImage, (u32, u32)), String>>),
+    Loading(Receiver<Decoded>),
     Ready(egui::TextureHandle),
     Failed(String),
 }

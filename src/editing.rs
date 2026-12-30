@@ -149,14 +149,14 @@ pub fn apply(op: &Op, text: &mut String, curs: &mut Vec<Cur>, cfg: &Cfg) -> bool
         _ => {
             let mut changed = false;
             let mut delta: isize = 0;
-            for i in 0..curs.len() {
-                let mut c = curs[i];
+            for cur in curs.iter_mut() {
+                let mut c = *cur;
                 c.anchor = (c.anchor as isize + delta) as usize;
                 c.head = (c.head as isize + delta) as usize;
                 let (nc, d, ch_changed) = edit_one(op, &mut ch, c, cfg);
                 delta += d;
                 changed |= ch_changed;
-                curs[i] = nc;
+                *cur = nc;
             }
             changed
         }
@@ -576,11 +576,10 @@ fn pair_logic(ch: &mut Vec<char>, c: Cur, t: char) -> Option<(Cur, isize, bool)>
         return Some((Cur::new(a, h, c.primary), 2, true));
     }
     // Typing a closer that is already there: step over it.
-    if matches!(t, ')' | ']' | '}') || is_quote(t) {
-        if next == Some(t) {
+    if (matches!(t, ')' | ']' | '}') || is_quote(t))
+        && next == Some(t) {
             return Some((caret(lo + 1, c.primary), 0, false));
         }
-    }
     let closer = closer?;
     let next_ok = next.is_none_or(|n| n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':'));
     if closer_of(t).is_some() {

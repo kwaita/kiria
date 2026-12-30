@@ -2,6 +2,7 @@
 name = "kiria"
 version = "0.3.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Kiria - a small code editor built with egui and Material 3"
 
 [dependencies]
@@ -27,6 +28,7 @@ rodio = { version = "=0.21.1", default-features = true }
 arboard = { version = "3", default-features = false, features = ["wayland-data-control", "image-data"] }
 discord-rich-presence = "1.1"
 regex = "1"
+trash = "5"
 
 [features]
 # Load http(s) images in Markdown previews (needs a C toolchain + cmake to build).

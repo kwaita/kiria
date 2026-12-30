@@ -49,13 +49,19 @@ pub fn outline(lang: Lang, text: &str) -> Vec<Symbol> {
                     add(w, "data_object");
                 }
             }
-            Lang::Js => {
+            Lang::Js | Lang::Ts => {
                 let l = line.strip_prefix("export ").unwrap_or(line);
                 let l = l.strip_prefix("default ").unwrap_or(l);
                 let l = l.strip_prefix("async ").unwrap_or(l);
                 if let Some(w) = word_after(l, "function") {
                     add(w, "function");
                 } else if let Some(w) = word_after(l, "class") {
+                    add(w, "data_object");
+                } else if let Some(w) = ["interface", "type", "enum"]
+                    .iter()
+                    .filter(|_| lang == Lang::Ts)
+                    .find_map(|k| word_after(l, k))
+                {
                     add(w, "data_object");
                 } else if let Some(w) = word_after(l, "const").or_else(|| word_after(l, "let")) {
                     if l.contains("=>") || l.contains("function") {

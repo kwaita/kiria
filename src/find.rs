@@ -64,14 +64,12 @@ impl FindState {
         // Byte -> char offsets in one pass.
         self.chars.clear();
         let mut m = 0usize;
-        let mut char_idx = 0usize;
         let mut starts: Vec<usize> = Vec::with_capacity(self.bytes.len());
-        for (byte_idx, _) in text.char_indices() {
+        for (char_idx, (byte_idx, _)) in text.char_indices().enumerate() {
             while m < self.bytes.len() && self.bytes[m].0 == byte_idx {
                 starts.push(char_idx);
                 m += 1;
             }
-            char_idx += 1;
         }
         let qlen = self.query.chars().count();
         self.chars = starts.into_iter().map(|c| (c, c + qlen)).collect();

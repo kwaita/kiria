@@ -1,7 +1,7 @@
 //! Everything Kiria keeps on disk besides your own files:
 //! settings, the last session, and crash-recovery snapshots.
 
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,10 +20,7 @@ fn write_atomic(path: &Path, data: &[u8]) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let tmp = path.with_extension("tmp");
-    if fs::write(&tmp, data).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    }
+    let _ = crate::fsutil::write_atomic(path, data);
 }
 
 // ------------------------------------------------------------------ settings
@@ -242,12 +239,7 @@ impl Session {
     }
 
     fn path_for(root: &str) -> PathBuf {
-        // FNV-1a: stable across runs (std's hasher is not).
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in root.bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
+        let h = crate::fsutil::hash(root.as_bytes());
         config_dir().join("sessions").join(format!("{h:016x}.json"))
     }
 
@@ -276,6 +268,9 @@ pub struct RecoveredDoc {
     pub crlf: bool,
     #[serde(default)]
     pub cursor: usize,
+    /// Hash of the file on disk that these edits were based on.
+    #[serde(default)]
+    pub disk: Option<u64>,
 }
 
 fn recovery_dir() -> PathBuf {
@@ -284,44 +279,176 @@ fn recovery_dir() -> PathBuf {
 
 /// A unique, stable file key for a document in this run of the app.
 pub fn new_recovery_key(id: u64) -> String {
+    format!("{:x}-{id}", start_nanos())
+}
+
+fn start_nanos() -> u128 {
     static START: OnceLock<u128> = OnceLock::new();
-    let start = START.get_or_init(|| {
+    *START.get_or_init(|| {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0)
+    })
+}
+
+// Every running Kiria has its own folder `recovery/<instance>/`, plus a
+// `recovery/<instance>.lock` it keeps locked for as long as it lives. Another
+// instance only offers to recover folders whose lock is free (owner is gone).
+
+fn instance_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| format!("{}-{}", start_nanos(), std::process::id()))
+}
+
+/// Opens and locks `path`. `None` means somebody else holds it.
+fn try_claim(path: &Path) -> Option<File> {
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => None,
+        // Locked, or a filesystem without locking support.
+        _ => Some(file),
+    }
+}
+
+fn own_dir() -> PathBuf {
+    static LOCK: OnceLock<Option<File>> = OnceLock::new();
+    let base = recovery_dir();
+    LOCK.get_or_init(|| {
+        let _ = fs::create_dir_all(&base);
+        try_claim(&base.join(format!("{}.lock", instance_name())))
     });
-    format!("{start:x}-{id}")
+    base.join(instance_name())
 }
 
 pub fn recovery_write(key: &str, doc: &RecoveredDoc) {
     if let Ok(json) = serde_json::to_vec(doc) {
-        write_atomic(&recovery_dir().join(format!("{key}.json")), &json);
+        write_atomic(&own_dir().join(format!("{key}.json")), &json);
     }
 }
 
 pub fn recovery_remove(key: &str) {
-    let _ = fs::remove_file(recovery_dir().join(format!("{key}.json")));
+    let _ = fs::remove_file(recovery_dir().join(instance_name()).join(format!("{key}.json")));
 }
 
-pub fn recovery_clear_all() {
-    let _ = fs::remove_dir_all(recovery_dir());
+/// Drops this instance's snapshots (quit without saving).
+pub fn recovery_discard_own() {
+    let _ = fs::remove_dir_all(recovery_dir().join(instance_name()));
 }
 
-pub fn recovery_list() -> Vec<RecoveredDoc> {
-    let Ok(read) = fs::read_dir(recovery_dir()) else {
-        return Vec::new();
+/// On a normal exit: removes our folder and lock if nothing is left in them.
+pub fn recovery_release() {
+    let base = recovery_dir();
+    let dir = base.join(instance_name());
+    // `remove_dir` only succeeds on an empty folder.
+    if !dir.exists() || fs::remove_dir(&dir).is_ok() {
+        let _ = fs::remove_file(base.join(format!("{}.lock", instance_name())));
+    }
+}
+
+/// Snapshots left behind by instances that are no longer running. Their locks
+/// are held while this value lives, so no second window offers them too.
+#[derive(Default)]
+pub struct Orphans {
+    pub docs: Vec<RecoveredDoc>,
+    files: Vec<PathBuf>,
+    dirs: Vec<(PathBuf, File)>,
+}
+
+impl Orphans {
+    /// Deletes exactly what was claimed (after restoring or discarding it).
+    pub fn delete(&mut self) {
+        for f in self.files.drain(..) {
+            let _ = fs::remove_file(f);
+        }
+        for (dir, _lock) in self.dirs.drain(..) {
+            let _ = fs::remove_dir_all(&dir);
+            let _ = fs::remove_file(dir.with_extension("lock"));
+        }
+        self.docs.clear();
+    }
+}
+
+pub fn recovery_claim() -> Orphans {
+    claim_in(&recovery_dir(), instance_name())
+}
+
+fn claim_in(base: &Path, own: &str) -> Orphans {
+    let mut out = Orphans::default();
+    let Ok(read) = fs::read_dir(base) else {
+        return out;
     };
-    let mut entries: Vec<_> = read
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .collect();
-    entries.sort_by_key(|e| e.file_name());
-    entries
-        .iter()
-        .filter_map(|e| fs::read_to_string(e.path()).ok())
-        .filter_map(|s| serde_json::from_str::<RecoveredDoc>(&s).ok())
-        .collect()
+    let mut entries: Vec<PathBuf> = read.flatten().map(|e| e.path()).collect();
+    entries.sort();
+    let is_json = |p: &Path| p.extension().is_some_and(|x| x == "json");
+    let load = |p: &Path| {
+        fs::read_to_string(p).ok().and_then(|s| serde_json::from_str::<RecoveredDoc>(&s).ok())
+    };
+    for path in entries {
+        if path.is_dir() {
+            if path.file_name().is_some_and(|n| n == own) {
+                continue;
+            }
+            let Some(lock) = try_claim(&path.with_extension("lock")) else {
+                continue; // still running
+            };
+            let mut found: Vec<PathBuf> = fs::read_dir(&path)
+                .map(|r| r.flatten().map(|e| e.path()).filter(|p| is_json(p)).collect())
+                .unwrap_or_default();
+            found.sort();
+            let docs: Vec<_> = found.iter().filter_map(|p| load(p)).collect();
+            if docs.is_empty() && found.is_empty() {
+                let _ = fs::remove_dir_all(&path);
+                let _ = fs::remove_file(path.with_extension("lock"));
+            } else if !docs.is_empty() {
+                out.docs.extend(docs);
+                out.dirs.push((path, lock));
+            }
+        } else if is_json(&path) {
+            // Written by an older Kiria, directly in `recovery/`.
+            if let Some(d) = load(&path) {
+                out.docs.push(d);
+                out.files.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn only_dead_instances_are_claimed() {
+        let base = std::env::temp_dir().join(format!("kiria-rec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let doc = RecoveredDoc {
+            path: None,
+            untitled_name: "u".into(),
+            text: "t".into(),
+            crlf: false,
+            cursor: 0,
+            disk: None,
+        };
+        for name in ["alive", "dead"] {
+            fs::create_dir_all(base.join(name)).unwrap();
+            fs::write(base.join(name).join("1.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+        }
+        let running = try_claim(&base.join("alive.lock")).unwrap();
+
+        let mut first = claim_in(&base, "me");
+        assert_eq!(first.docs.len(), 1);
+        // A second window must not get the same snapshots.
+        assert!(claim_in(&base, "other").docs.is_empty());
+        first.delete();
+        assert!(!base.join("dead").exists());
+        assert!(base.join("alive/1.json").exists());
+
+        drop(running);
+        assert_eq!(claim_in(&base, "me").docs.len(), 1);
+        let _ = fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]

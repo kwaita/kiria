@@ -21,6 +21,7 @@ pub enum Lang {
     Python,
     Css,
     Js,
+    Ts,
     Json,
     Markdown,
     Rust,
@@ -41,6 +42,7 @@ impl Lang {
             "py" | "pyw" | "pyi" => Lang::Python,
             "css" => Lang::Css,
             "js" | "mjs" | "cjs" | "jsx" => Lang::Js,
+            "ts" | "tsx" | "mts" | "cts" => Lang::Ts,
             "json" | "jsonc" | "webmanifest" => Lang::Json,
             "md" | "markdown" | "mdown" | "mkd" | "mdx" => Lang::Markdown,
             "rs" => Lang::Rust,
@@ -58,7 +60,8 @@ impl Lang {
             "html" | "xml" | "htm" | "svg" => Lang::Html,
             "py" | "python" => Lang::Python,
             "css" => Lang::Css,
-            "js" | "javascript" | "jsx" | "mjs" | "ts" | "typescript" | "tsx" => Lang::Js,
+            "js" | "javascript" | "jsx" | "mjs" => Lang::Js,
+            "ts" | "typescript" | "tsx" => Lang::Ts,
             "json" | "jsonc" => Lang::Json,
             "md" | "markdown" => Lang::Markdown,
             "rust" | "rs" => Lang::Rust,
@@ -77,6 +80,7 @@ impl Lang {
             Lang::Python => "Python",
             Lang::Css => "CSS",
             Lang::Js => "JavaScript",
+            Lang::Ts => "TypeScript",
             Lang::Json => "JSON",
             Lang::Markdown => "Markdown",
             Lang::Rust => "Rust",
@@ -130,7 +134,8 @@ fn lex_into(lang: Lang, text: &str, base: usize, out: &mut Vec<Span>) {
         Lang::Html => lex_html(text, base, out),
         Lang::Python => lex_python(text, base, out),
         Lang::Css => lex_css(text, base, out),
-        Lang::Js => lex_js(text, base, out),
+        Lang::Js => lex_js(text, base, out, false),
+        Lang::Ts => lex_js(text, base, out, true),
         Lang::Json => lex_json(text, base, out),
         Lang::Markdown => lex_markdown(text, base, out),
         Lang::Rust => lex_generic(text, base, out, &RUST),
@@ -391,7 +396,12 @@ const JS_KEYWORDS: &[&str] = &[
     "this", "throw", "try", "typeof", "var", "void", "while", "with", "yield",
 ];
 
-fn lex_js(s: &str, base: usize, out: &mut Vec<Span>) {
+const TS_KEYWORDS: &[&str] = &[
+    "abstract", "as", "declare", "enum", "implements", "infer", "interface", "is", "keyof",
+    "namespace", "private", "protected", "public", "readonly", "satisfies", "type",
+];
+
+fn lex_js(s: &str, base: usize, out: &mut Vec<Span>, ts: bool) {
     let b = s.as_bytes();
     let mut i = 0;
     let mut prev_word = "";
@@ -426,7 +436,7 @@ fn lex_js(s: &str, base: usize, out: &mut Vec<Span>) {
             }
             let word = &s[i..j];
             let next = skip_ws(b, j);
-            let kind = if JS_KEYWORDS.contains(&word) {
+            let kind = if JS_KEYWORDS.contains(&word) || (ts && TS_KEYWORDS.contains(&word)) {
                 Kind::Keyword
             } else if matches!(word, "true" | "false" | "null" | "undefined" | "NaN" | "Infinity") {
                 Kind::Constant
@@ -724,7 +734,7 @@ fn lex_html(s: &str, base: usize, out: &mut Vec<Span>) {
                 let end = find_ci(b, needle, i).unwrap_or(b.len());
                 let inner = &s[i..end];
                 if tag == "script" {
-                    lex_js(inner, base + i, out);
+                    lex_js(inner, base + i, out, false);
                 } else {
                     lex_css(inner, base + i, out);
                 }
@@ -907,9 +917,9 @@ fn lex_generic(s: &str, base: usize, out: &mut Vec<Span>, g: &Generic) {
                     Kind::Function
                 } else if g.rust && matches!(prev_word.as_str(), "struct" | "enum" | "trait" | "type" | "impl" | "mod") {
                     Kind::Type
-                } else if g.rust && b.get(j) == Some(&b'!') {
-                    Kind::Function
-                } else if next < b.len() && b[next] == b'(' && !g.shell {
+                } else if (g.rust && b.get(j) == Some(&b'!'))
+                    || (next < b.len() && b[next] == b'(' && !g.shell)
+                {
                     Kind::Function
                 } else if word.as_bytes()[0].is_ascii_uppercase() && word.len() > 1 && !g.ci && !g.shell {
                     Kind::Type

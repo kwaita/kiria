@@ -4,16 +4,22 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crate::diagnostics::Diag;
 use crate::diff::{self, LineDiff};
 use crate::editing::Cur;
+use crate::fsutil;
 use crate::highlight::Lang;
 use crate::storage::{self, RecoveredDoc};
 
 /// Files larger than this are refused (the text widget is not built for them).
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let m = fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
 
 /// A selection / scroll request applied on the next frame (in chars).
 #[derive(Clone, Copy, Debug)]
@@ -36,6 +42,14 @@ pub struct Doc {
     pub dirty: bool,
     /// The file used CRLF line endings; restored on save.
     pub crlf: bool,
+    /// Hash of the file as last read or written; `None` if never on disk.
+    pub disk: Option<u64>,
+    /// Modification time and size then, to make polling cheap.
+    disk_stamp: Option<(SystemTime, u64)>,
+    /// Someone else changed or removed the file and the user has not decided yet.
+    pub disk_conflict: bool,
+    /// The conflict dialog has been shown for it.
+    pub conflict_prompted: bool,
     pub jump: Option<Jump>,
     pub lang: Lang,
     /// Bumped on every edit.
@@ -70,6 +84,10 @@ impl Doc {
             text,
             dirty: false,
             crlf,
+            disk: None,
+            disk_stamp: None,
+            disk_conflict: false,
+            conflict_prompted: false,
             jump: None,
             lang,
             rev: 0,
@@ -99,13 +117,17 @@ impl Doc {
         if meta.len() > MAX_FILE_BYTES {
             return Err(io::Error::other("file is larger than 8 MB"));
         }
+        let stamp = stamp(path);
         let bytes = fs::read(path)?;
+        let disk = fsutil::hash(&bytes);
         let raw =
             String::from_utf8(bytes).map_err(|_| io::Error::other("not a UTF-8 text file"))?;
         let crlf = raw.contains("\r\n");
         let text = if crlf { raw.replace("\r\n", "\n") } else { raw };
         let mut d = Self::base(id, Some(path.to_path_buf()), text, crlf);
         d.baseline = Some(d.text.clone());
+        d.disk = Some(disk);
+        d.disk_stamp = stamp;
         Ok(d)
     }
 
@@ -121,12 +143,22 @@ impl Doc {
         }
         d.cursor_char = r.cursor;
         // Compare against what is on disk, if the file still exists.
-        d.baseline = d
-            .path
-            .as_ref()
-            .and_then(|p| fs::read_to_string(p).ok())
-            .map(|t| t.replace("\r\n", "\n"));
+        let on_disk = d.path.as_ref().and_then(|p| fs::read_to_string(p).ok());
+        d.baseline = on_disk.as_ref().map(|t| t.replace("\r\n", "\n"));
         d.touch();
+        d.disk = r.disk;
+        if d.path.is_some() {
+            let now = on_disk.as_ref().map(|t| fsutil::hash(t.as_bytes()));
+            d.disk_conflict = match r.disk {
+                // Changed or removed since these edits were made.
+                Some(then) => now != Some(then),
+                // Old snapshot: we cannot tell, so ask unless they agree.
+                None => d.baseline.as_ref().is_some_and(|b| *b != d.text),
+            };
+            if !d.disk_conflict {
+                d.disk = now;
+            }
+        }
         d
     }
 
@@ -147,21 +179,98 @@ impl Doc {
         self.last_edit = Some(Instant::now());
     }
 
-    /// Writes the buffer to `path` and adopts it as the document's path.
-    pub fn save_to(&mut self, path: &Path) -> io::Result<()> {
+    /// The bytes a save would write.
+    fn encoded(&self) -> Vec<u8> {
         if self.crlf {
-            fs::write(path, self.text.replace('\n', "\r\n"))?;
+            self.text.replace('\n', "\r\n").into_bytes()
         } else {
-            fs::write(path, &self.text)?;
+            self.text.clone().into_bytes()
         }
+    }
+
+    /// Writes the buffer to `path` and adopts it as the document's path.
+    ///
+    /// Refuses to overwrite our own file if someone else changed or removed it;
+    /// see [`Self::keep_mine`].
+    pub fn save_to(&mut self, path: &Path) -> io::Result<()> {
+        let data = self.encoded();
+        if self.path.as_deref() == Some(path) {
+            let blocked = self.disk_conflict
+                || self.disk.is_some_and(|known| match fs::read(path) {
+                    Ok(now) => fsutil::hash(&now) != known && now != data,
+                    Err(e) => e.kind() == io::ErrorKind::NotFound,
+                });
+            if blocked {
+                self.disk_conflict = true;
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "the file changed on disk"));
+            }
+        }
+        fsutil::write_atomic(path, &data)?;
         self.path = Some(path.to_path_buf());
         self.lang = Lang::from_path(Some(path));
         self.diag = None;
         self.dirty = false;
         self.last_edit = None;
         self.snapshot_rev = None;
+        self.disk = Some(fsutil::hash(&data));
+        self.disk_stamp = stamp(path);
+        self.disk_conflict = false;
+        self.conflict_prompted = false;
         storage::recovery_remove(&self.recovery_key);
         Ok(())
+    }
+
+    /// The user chose their version: the next save may overwrite what is there.
+    pub fn keep_mine(&mut self) {
+        let Some(path) = &self.path else { return };
+        self.disk = fs::read(path).ok().map(|b| fsutil::hash(&b));
+        self.disk_stamp = stamp(path);
+        self.disk_conflict = false;
+        self.conflict_prompted = false;
+    }
+
+    /// Looks for changes made by other programs. A document without unsaved
+    /// edits is reloaded; one with edits is flagged as a conflict.
+    /// Returns true if it was reloaded.
+    pub fn poll_disk(&mut self) -> bool {
+        let (Some(path), Some(known)) = (self.path.clone(), self.disk) else {
+            return false;
+        };
+        let now = stamp(&path);
+        if now.is_some() && now == self.disk_stamp {
+            return false;
+        }
+        self.disk_stamp = now;
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                if e.kind() == io::ErrorKind::NotFound {
+                    self.disk_conflict = true;
+                }
+                return false;
+            }
+        };
+        let hash = fsutil::hash(&bytes);
+        if hash == known {
+            // Touched, or changed back.
+            self.disk_conflict = false;
+            self.conflict_prompted = false;
+            return false;
+        }
+        if bytes == self.encoded() {
+            self.disk = Some(hash);
+            self.disk_conflict = false;
+            self.dirty = false;
+            self.last_edit = None;
+            storage::recovery_remove(&self.recovery_key);
+            return false;
+        }
+        if !self.dirty && self.reload_from_disk().is_ok() {
+            return true;
+        }
+        self.disk_conflict = true;
+        self.conflict_prompted = false;
+        false
     }
 
     /// Sets what the gutter markers compare against (HEAD text from Git).
@@ -175,7 +284,10 @@ impl Doc {
     /// Re-reads the file from disk, dropping unsaved edits.
     pub fn reload_from_disk(&mut self) -> io::Result<()> {
         let path = self.path.clone().ok_or_else(|| io::Error::other("no path"))?;
-        let raw = String::from_utf8(fs::read(&path)?).map_err(|_| io::Error::other("not a UTF-8 text file"))?;
+        let stamp = stamp(&path);
+        let bytes = fs::read(&path)?;
+        let disk = fsutil::hash(&bytes);
+        let raw = String::from_utf8(bytes).map_err(|_| io::Error::other("not a UTF-8 text file"))?;
         self.crlf = raw.contains("\r\n");
         self.text = if self.crlf { raw.replace("\r\n", "\n") } else { raw };
         self.baseline = Some(self.text.clone());
@@ -186,6 +298,10 @@ impl Doc {
         self.rev += 1;
         self.diff = None;
         self.diag = None;
+        self.disk = Some(disk);
+        self.disk_stamp = stamp;
+        self.disk_conflict = false;
+        self.conflict_prompted = false;
         storage::recovery_remove(&self.recovery_key);
         Ok(())
     }
@@ -290,6 +406,62 @@ impl Doc {
             text: self.text.clone(),
             crlf: self.crlf,
             cursor: self.cursor_char,
+            disk: self.disk,
         }
+    }
+}
+
+#[cfg(test)]
+mod disk_tests {
+    use super::*;
+
+    fn file(name: &str, text: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("kiria-doc-{name}-{}", std::process::id()));
+        fs::write(&p, text).unwrap();
+        p
+    }
+
+    #[test]
+    fn save_refuses_to_overwrite_an_outside_change() {
+        let p = file("conflict", "one\n");
+        let mut d = Doc::open(1, &p).unwrap();
+        d.text = "mine\n".into();
+        d.touch();
+        fs::write(&p, "theirs\n").unwrap();
+        assert!(d.save_to(&p).is_err());
+        assert!(d.disk_conflict && d.dirty);
+        assert_eq!(fs::read_to_string(&p).unwrap(), "theirs\n");
+        d.keep_mine();
+        d.save_to(&p).unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "mine\n");
+        let _ = fs::remove_file(p);
+    }
+
+    #[test]
+    fn clean_documents_reload_and_deleted_files_are_not_recreated() {
+        let p = file("poll", "one\r\n");
+        let mut d = Doc::open(2, &p).unwrap();
+        fs::write(&p, "a longer line\r\n").unwrap();
+        assert!(d.poll_disk());
+        assert_eq!(d.text, "a longer line\n");
+
+        fs::remove_file(&p).unwrap();
+        assert!(!d.poll_disk());
+        d.touch();
+        assert!(d.save_to(&p).is_err());
+        assert!(!p.exists());
+    }
+
+    #[test]
+    fn recovered_edits_over_a_newer_file_are_a_conflict() {
+        let p = file("recovered", "old\n");
+        let mut d = Doc::open(3, &p).unwrap();
+        d.text = "unsaved\n".into();
+        d.touch();
+        let snapshot = d.snapshot();
+        assert!(!Doc::from_recovered(4, 1, snapshot.clone()).disk_conflict);
+        fs::write(&p, "newer\n").unwrap();
+        assert!(Doc::from_recovered(5, 1, snapshot).disk_conflict);
+        let _ = fs::remove_file(p);
     }
 }

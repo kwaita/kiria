@@ -410,7 +410,7 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 {
+        if b[i] == b'%' && i + 2 < b.len() {
             if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
                 out.push(v);
                 i += 3;
@@ -581,6 +581,7 @@ fn measure(ui: &Ui, env: &Env, it: &Inline, heading: u8, avail: f32) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_inlines(ui: &mut Ui, env: &Env, inl: &[Inline], center: bool, heading: u8, quote: bool, bold_all: bool, bullet: &Option<String>) {
     if !center {
         ui.horizontal_wrapped(|ui| {

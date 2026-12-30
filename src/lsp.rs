@@ -22,21 +22,13 @@ pub struct Event {
     pub params: Option<Value>,
 }
 
+#[derive(Default)]
 pub struct LspManager {
     clients: HashMap<(PathBuf, Lang), Client>,
     failed: HashMap<(PathBuf, Lang), String>,
     pub status: Option<String>,
 }
 
-impl Default for LspManager {
-    fn default() -> Self {
-        Self {
-            clients: HashMap::new(),
-            failed: HashMap::new(),
-            status: None,
-        }
-    }
-}
 
 impl LspManager {
     pub fn clear(&mut self) {
@@ -57,7 +49,7 @@ impl LspManager {
         if !server_supported(lang, custom_command) {
             return;
         }
-        let key = (root.to_path_buf(), lang);
+        let key = (root.to_path_buf(), server_lang(lang));
         if !self.clients.contains_key(&key) && !self.failed.contains_key(&key) {
             match Client::spawn(root, lang, custom_command) {
                 Ok(client) => {
@@ -267,8 +259,8 @@ impl Client {
             ).is_ok() {
                 self.open_docs.insert(path.to_path_buf(), rev);
             }
-        } else if previous != Some(rev) {
-            if self
+        } else if previous != Some(rev)
+            && self
                 .notify(
                     "textDocument/didChange",
                     json!({
@@ -280,7 +272,6 @@ impl Client {
             {
                 self.open_docs.insert(path.to_path_buf(), rev);
             }
-        }
     }
 
     fn poll(&mut self) -> Vec<RawEvent> {
@@ -369,7 +360,7 @@ fn server_command(lang: Lang) -> Option<(String, Vec<String>)> {
     let (program, args): (&str, &[&str]) = match lang {
         Lang::Rust => ("rust-analyzer", &[]),
         Lang::Python => ("basedpyright-langserver", &["--stdio"]),
-        Lang::Js => ("typescript-language-server", &["--stdio"]),
+        Lang::Js | Lang::Ts => ("typescript-language-server", &["--stdio"]),
         Lang::Html => ("vscode-html-language-server", &["--stdio"]),
         Lang::Css => ("vscode-css-language-server", &["--stdio"]),
         Lang::Json => ("vscode-json-language-server", &["--stdio"]),
@@ -434,11 +425,23 @@ pub fn text_document_position(path: &Path, text: &str, char_offset: usize) -> Va
     })
 }
 
+/// One server handles both JavaScript and TypeScript.
+pub fn server_lang(lang: Lang) -> Lang {
+    if lang == Lang::Ts { Lang::Js } else { lang }
+}
+
 fn language_id_for_path(path: &Path) -> &'static str {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "jsx" => return "javascriptreact",
+        "tsx" => return "typescriptreact",
+        _ => {}
+    }
     match Lang::from_path(Some(path)) {
         Lang::Rust => "rust",
         Lang::Python => "python",
         Lang::Js => "javascript",
+        Lang::Ts => "typescript",
         Lang::Html => "html",
         Lang::Css => "css",
         Lang::Json => "json",
@@ -453,7 +456,20 @@ fn language_id_for_path(path: &Path) -> &'static str {
 
 pub fn file_uri(path: &Path) -> String {
     let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let path = absolute.to_string_lossy();
+    uri_from_str(&absolute.to_string_lossy(), cfg!(windows))
+}
+
+fn uri_from_str(path: &str, windows: bool) -> String {
+    let path = if windows {
+        // `canonicalize` returns verbatim paths (`\\?\C:\..`), which are not URIs.
+        let plain = match path.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+        };
+        plain.replace('\\', "/")
+    } else {
+        path.to_owned()
+    };
     let mut encoded = String::new();
     for byte in path.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b':' | b'-' | b'_' | b'.' | b'~') {
@@ -462,7 +478,9 @@ pub fn file_uri(path: &Path) -> String {
             encoded.push_str(&format!("%{byte:02X}"));
         }
     }
-    if cfg!(windows) {
+    if windows && encoded.starts_with("//") {
+        format!("file:{encoded}") // UNC: file://server/share/..
+    } else if windows {
         format!("file:///{encoded}")
     } else {
         format!("file://{encoded}")
@@ -470,12 +488,11 @@ pub fn file_uri(path: &Path) -> String {
 }
 
 pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
+    str_from_uri(uri, cfg!(windows)).map(PathBuf::from)
+}
+
+fn str_from_uri(uri: &str, windows: bool) -> Option<String> {
     let encoded = uri.strip_prefix("file://")?;
-    let encoded = if cfg!(windows) {
-        encoded.strip_prefix('/').unwrap_or(encoded)
-    } else {
-        encoded
-    };
     let bytes = encoded.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -489,7 +506,15 @@ pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    String::from_utf8(decoded).ok().map(PathBuf::from)
+    let path = String::from_utf8(decoded).ok()?;
+    if !windows {
+        return Some(path);
+    }
+    let path = match path.strip_prefix('/') {
+        Some(drive) => drive.to_owned(),
+        None => format!("//{path}"), // had a host: UNC
+    };
+    Some(path.replace('/', "\\"))
 }
 
 pub(crate) fn write_frame(writer: &mut impl Write, value: &Value) -> std::io::Result<()> {
@@ -590,6 +615,25 @@ mod tests {
             .unwrap()
             .iter()
             .any(|path| path == "target"));
+    }
+
+    #[test]
+    fn windows_paths_become_proper_uris() {
+        let uri = uri_from_str(r"\\?\C:\my code\a.rs", true);
+        assert_eq!(uri, "file:///C:/my%20code/a.rs");
+        assert_eq!(str_from_uri(&uri, true).unwrap(), r"C:\my code\a.rs");
+        assert_eq!(str_from_uri("file:///c%3A/x.ts", true).unwrap(), r"c:\x.ts");
+        let unc = uri_from_str(r"\\?\UNC\server\share\f.rs", true);
+        assert_eq!(unc, "file://server/share/f.rs");
+        assert_eq!(str_from_uri(&unc, true).unwrap(), r"\\server\share\f.rs");
+    }
+
+    #[test]
+    fn typescript_gets_its_own_language_id() {
+        assert_eq!(language_id_for_path(Path::new("a.ts")), "typescript");
+        assert_eq!(language_id_for_path(Path::new("a.tsx")), "typescriptreact");
+        assert_eq!(language_id_for_path(Path::new("a.jsx")), "javascriptreact");
+        assert_eq!(server_lang(Lang::from_path(Some(Path::new("a.mts")))), Lang::Js);
     }
 
     #[test]

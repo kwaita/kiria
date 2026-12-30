@@ -14,6 +14,7 @@ mod editor;
 mod explorer;
 mod find;
 mod format;
+mod fsutil;
 mod git;
 mod gitview;
 mod highlight;

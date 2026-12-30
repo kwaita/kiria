@@ -226,7 +226,7 @@ fn parse_status(raw: &str) -> Vec<Change> {
             }
         }
     }
-    out.sort_by(|a, b| a.path.to_lowercase().cmp(&b.path.to_lowercase()));
+    out.sort_by_key(|a| a.path.to_lowercase());
     out
 }
 

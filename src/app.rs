@@ -34,6 +34,7 @@ use crate::media::{self, Media};
 use crate::panel::Panel;
 use crate::run::{self, Plan};
 use crate::format;
+use crate::fsutil;
 use crate::mdutil;
 use crate::symbols;
 use crate::terminal::{TermAct, Terminal};
@@ -101,6 +102,8 @@ enum LspRequestKind {
 struct LspRequestContext {
     kind: LspRequestKind,
     doc_id: u64,
+    /// Document revision the request was made against.
+    rev: u64,
     start: usize,
     end: usize,
 }
@@ -112,12 +115,14 @@ struct CompletionItem {
 
 struct CompletionPopup {
     doc_id: u64,
+    rev: u64,
     start: usize,
     end: usize,
     items: Vec<CompletionItem>,
 }
 
 enum Dialog {
+    DiskChanged(u64),
     Shortcuts,
     Settings,
     ConfirmClose(u64),
@@ -187,7 +192,8 @@ pub struct App {
     tree_menu: Option<TreeMenu>,
     allow_quit: bool,
     last_title: String,
-    recovered: Vec<storage::RecoveredDoc>,
+    recovered: storage::Orphans,
+    last_disk_check: Instant,
     // status bar
     cursor_info: (usize, usize, usize, usize),
     cursor_count: usize,
@@ -331,7 +337,8 @@ impl App {
             tree_menu: None,
             allow_quit: false,
             last_title: String::new(),
-            recovered: Vec::new(),
+            recovered: storage::Orphans::default(),
+            last_disk_check: Instant::now(),
             cursor_info: (1, 1, 0, 1),
             cursor_count: 1,
             panes: layout::Layout::new(),
@@ -369,8 +376,8 @@ impl App {
         } else if app.settings.restore_session {
             app.restore_session(&session);
         }
-        app.recovered = storage::recovery_list();
-        if !app.recovered.is_empty() {
+        app.recovered = storage::recovery_claim();
+        if !app.recovered.docs.is_empty() {
             app.dialog = Some(Dialog::Recover);
         }
         app
@@ -527,22 +534,53 @@ impl App {
         }
     }
 
+    /// Picks up changes other programs made to open files, and asks about
+    /// the ones that collide with unsaved edits.
+    fn check_disk(&mut self) {
+        // While Git is rewriting files, wait for it to report what it touched.
+        if self.git.busy.is_none() && self.last_disk_check.elapsed() >= Duration::from_secs(1) {
+            self.last_disk_check = Instant::now();
+            for d in &mut self.docs {
+                let cursor = d.cursor_char;
+                if d.poll_disk() {
+                    let c = cursor.min(d.text.chars().count());
+                    d.jump = Some(Jump { start: c, end: c, select: true, focus: false });
+                }
+            }
+        }
+        if self.dialog.is_none() {
+            if let Some(d) = self
+                .docs
+                .iter_mut()
+                .find(|d| d.dirty && d.disk_conflict && !d.conflict_prompted)
+            {
+                d.conflict_prompted = true;
+                self.dialog = Some(Dialog::DiskChanged(d.id));
+            }
+        }
+    }
+
     /// Autosave to disk and crash-recovery snapshots.
     fn background_work(&mut self) {
         let now = Instant::now();
+        self.check_disk();
 
         if self.settings.autosave {
             let delay = Duration::from_secs_f32(self.settings.autosave_delay_secs);
             for i in 0..self.docs.len() {
                 let d = &self.docs[i];
                 let due = d.dirty
+                    && !d.disk_conflict
                     && d.path.is_some()
                     && d.last_edit.is_some_and(|t| now.duration_since(t) >= delay);
                 if due {
                     let path = d.path.clone().unwrap();
                     if let Err(e) = self.docs[i].save_to(&path) {
                         self.docs[i].last_edit = None;
-                        self.say(format!("Autosave failed: {e}"));
+                        // A conflict gets its own dialog.
+                        if !self.docs[i].disk_conflict {
+                            self.say(format!("Autosave failed: {e}"));
+                        }
                     } else {
                         self.git.poke();
                     }
@@ -551,7 +589,7 @@ impl App {
         }
 
         for d in &mut self.docs {
-            if d.dirty && d.snapshot_rev != Some(d.rev) {
+            if d.dirty && !self.allow_quit && d.snapshot_rev != Some(d.rev) {
                 let idle = d
                     .last_edit
                     .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(800));
@@ -568,7 +606,7 @@ impl App {
     }
 
     fn restore_recovered(&mut self) {
-        let list = std::mem::take(&mut self.recovered);
+        let list = std::mem::take(&mut self.recovered.docs);
         let count = list.len();
         for r in list {
             let existing = r
@@ -602,8 +640,12 @@ impl App {
                 }
             }
         }
-        // Old snapshot files are replaced by the new ones on the next tick.
-        storage::recovery_clear_all();
+        // Write our own snapshots before dropping the old ones.
+        for d in self.docs.iter_mut().filter(|d| d.dirty) {
+            storage::recovery_write(&d.recovery_key, &d.snapshot());
+            d.snapshot_rev = Some(d.rev);
+        }
+        self.recovered.delete();
         if !self.docs.is_empty() {
             self.activate(self.docs.len() - 1);
         }
@@ -805,7 +847,15 @@ impl App {
                 true
             }
             Err(e) => {
-                self.say(format!("Could not save: {e}"));
+                if self.docs[index].disk_conflict {
+                    // What is in the tab is not what is on disk: ask (again).
+                    if !self.docs[index].dirty {
+                        self.docs[index].touch();
+                    }
+                    self.docs[index].conflict_prompted = false;
+                } else {
+                    self.say(format!("Could not save: {e}"));
+                }
                 false
             }
         }
@@ -1245,7 +1295,7 @@ impl App {
             self.docs[index].touch();
             self.save_doc(index)
         } else {
-            match fs::write(&path, text) {
+            match fsutil::write_atomic(&path, text.as_bytes()) {
                 Ok(()) => {
                     self.git.poke();
                     true
@@ -1316,26 +1366,32 @@ impl App {
         Ok(())
     }
 
-    fn delete_entry(&mut self, path: &Path) -> Result<(), String> {
-        let res = if path.is_dir() {
-            fs::remove_dir_all(path)
-        } else {
-            fs::remove_file(path)
-        };
-        res.map_err(|e| e.to_string())?;
-        let mut i = self.docs.len();
-        while i > 0 {
-            i -= 1;
-            if self.docs[i]
-                .path
-                .as_deref()
-                .is_some_and(|p| p == path || p.starts_with(path))
-            {
+    /// Moves a file or folder to the system Trash / Recycle Bin. Tabs with
+    /// unsaved edits stay open; returns how many did.
+    fn delete_entry(&mut self, path: &Path) -> Result<usize, String> {
+        trash::delete(path).map_err(|e| e.to_string())?;
+        let mut kept = 0;
+        for i in (0..self.docs.len()).rev() {
+            let d = &mut self.docs[i];
+            if !d.path.as_deref().is_some_and(|p| p.starts_with(path)) {
+                continue;
+            }
+            if d.dirty {
+                // Autosave must not bring the file back.
+                d.disk_conflict = true;
+                d.conflict_prompted = true;
+                kept += 1;
+            } else {
                 self.close_doc(i);
             }
         }
+        let gone: Vec<u64> = self.media.iter().filter(|m| m.path.starts_with(path)).map(|m| m.id).collect();
+        for id in gone {
+            self.close_media(id);
+        }
         self.explorer.refresh();
-        Ok(())
+        self.git.poke();
+        Ok(kept)
     }
 
     fn handle_tree(&mut self, ctx: &egui::Context, act: TreeAct) {
@@ -1597,18 +1653,15 @@ impl App {
             }
             Action::FormatDocument => {
                 let unit = if self.settings.tab_spaces { " ".repeat(self.settings.tab_width as usize) } else { "\t".to_string() };
-                match self.docs.get_mut(self.active) {
-                    Some(doc) => match format::format(doc.lang, &doc.text, &unit) {
-                        Some(t) => {
-                            doc.text = t;
-                            doc.extra.clear();
-                            doc.touch();
-                            self.say("Document formatted");
-                        }
-                        None => self.say("Nothing to format (or the file has errors)"),
-                    },
-                    None => {}
-                }
+                if let Some(doc) = self.docs.get_mut(self.active) { match format::format(doc.lang, &doc.text, &unit) {
+                    Some(t) => {
+                        doc.text = t;
+                        doc.extra.clear();
+                        doc.touch();
+                        self.say("Document formatted");
+                    }
+                    None => self.say("Nothing to format (or the file has errors)"),
+                } }
             }
             Action::PinTab => {
                 if let Some(Tab::Doc(id)) = self.panes.active_tab() {
@@ -1826,10 +1879,10 @@ fn draw_petals(ui: &egui::Ui, rect: Rect, t: f32) {
         let y = rect.top() - 30.0 + (t * speed + phase * travel).rem_euclid(travel);
         let drift = (y - rect.top()) * 0.10;
         let x = rect.left()
-            + (hash(i, 4) * rect.width() + (t * freq + phase * 6.28).sin() * sway + drift)
+            + (hash(i, 4) * rect.width() + (t * freq + phase * std::f32::consts::TAU).sin() * sway + drift)
                 .rem_euclid(rect.width());
         let flip = (t * (1.0 + hash(i, 9)) + phase * 9.0).cos().abs() * 0.7 + 0.3;
-        let angle = hash(i, 7) * 6.28 + t * (hash(i, 8) - 0.5) * 2.4;
+        let angle = hash(i, 7) * std::f32::consts::TAU + t * (hash(i, 8) - 0.5) * 2.4;
         let (sa, ca) = angle.sin_cos();
         let pts: Vec<egui::Pos2> = (0..14)
             .map(|k| {
@@ -1947,6 +2000,29 @@ fn lsp_position_to_char(text: &str, pos: &serde_json::Value) -> usize {
     text[..byte].chars().count()
 }
 
+/// Applies `TextEdit`s whose ranges all refer to `text` as it is now.
+fn apply_lsp_edits(text: &str, edits: &[serde_json::Value]) -> String {
+    let mut edits: Vec<_> = edits
+        .iter()
+        .filter_map(|edit| {
+            let range = edit.get("range")?;
+            let start = lsp_position_to_byte(text, range.get("start")?)?;
+            let end = lsp_position_to_byte(text, range.get("end")?)?;
+            let replacement = edit.get("newText")?.as_str()?;
+            (start <= end).then_some((start, end, replacement))
+        })
+        .collect();
+    // Back to front. Several inserts at one spot keep the server's order, so
+    // the last of them is applied first.
+    edits.reverse();
+    edits.sort_by_key(|&(start, end, _)| std::cmp::Reverse((start, end)));
+    let mut out = text.to_owned();
+    for (start, end, replacement) in edits {
+        out.replace_range(start..end, replacement);
+    }
+    out
+}
+
 fn lsp_content_text(value: &serde_json::Value) -> String {
     if let Some(text) = value.as_str() {
         return text.to_owned();
@@ -1986,8 +2062,9 @@ impl App {
             .clone()
             .or_else(|| path.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| PathBuf::from("."));
-        let lang = doc.lang;
+        let lang = lsp::server_lang(doc.lang);
         let doc_id = doc.id;
+        let rev = doc.rev;
         let cursor = doc.cursor_char.min(doc.text.chars().count());
         self.lsp.sync_document(
             &root,
@@ -2046,7 +2123,7 @@ impl App {
             Ok(id) => {
                 self.lsp_requests.insert(
                     (root, lang, id),
-                    LspRequestContext { kind: request_kind, doc_id, start, end },
+                    LspRequestContext { kind: request_kind, doc_id, rev, start, end },
                 );
             }
             Err(error) => self.say(error),
@@ -2077,6 +2154,13 @@ impl App {
                 continue;
             }
             let result = event.result.unwrap_or(serde_json::Value::Null);
+            // Positions in the answer refer to the text we sent. If it has
+            // changed since, applying them would corrupt it.
+            let stale = !self.docs.iter().any(|d| d.id == context.doc_id && d.rev == context.rev);
+            if stale && matches!(context.kind, LspRequestKind::Completion | LspRequestKind::Format) {
+                self.say("The file changed, so the language server's answer was dropped. Try again.");
+                continue;
+            }
             match context.kind {
                 LspRequestKind::Completion => {
                     let items = result
@@ -2103,6 +2187,7 @@ impl App {
                     if !items.is_empty() {
                         self.lsp_completion = Some(CompletionPopup {
                             doc_id: context.doc_id,
+                            rev: context.rev,
                             start: context.start,
                             end: context.end,
                             items,
@@ -2126,6 +2211,11 @@ impl App {
                                 .or_else(|| location.get("range"));
                             if let Some(path) = lsp::path_from_uri(uri) {
                                 let pos = range.and_then(|r| r.get("start")).cloned();
+                                let path = self
+                                    .docs
+                                    .iter()
+                                    .find_map(|d| d.path.clone().filter(|p| same_file(p, &path)))
+                                    .unwrap_or(path);
                                 self.open_path(&path);
                                 if let Some(index) = self.docs.iter().position(|d| d.path.as_deref() == Some(path.as_path())) {
                                     let cursor = pos
@@ -2153,20 +2243,8 @@ impl App {
                     if let Some(edits) = result.as_array() {
                         if let Some(index) = self.docs.iter().position(|d| d.id == context.doc_id) {
                             let text = &self.docs[index].text;
-                            let mut edits: Vec<_> = edits
-                                .iter()
-                                .filter_map(|edit| {
-                                    let range = edit.get("range")?;
-                                    let start = lsp_position_to_byte(text, range.get("start")?)?;
-                                    let end = lsp_position_to_byte(text, range.get("end")?)?;
-                                    let replacement = edit.get("newText")?.as_str()?.to_owned();
-                                    Some((start, end, replacement))
-                                })
-                                .collect();
-                            edits.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
-                            for (start, end, replacement) in edits {
-                                self.docs[index].text.replace_range(start..end, &replacement);
-                            }
+                            let updated = apply_lsp_edits(text, edits);
+                            self.docs[index].text = updated;
                             self.docs[index].touch();
                         }
                     }
@@ -2218,6 +2296,10 @@ impl App {
 
     fn completion_ui(&mut self, ctx: &egui::Context) {
         let Some(popup) = self.lsp_completion.take() else { return };
+        // Typing (or a reload) makes the popup's positions meaningless.
+        if !self.docs.iter().any(|d| d.id == popup.doc_id && d.rev == popup.rev) {
+            return;
+        }
         let mut open = true;
         let mut chosen = None;
         egui::Window::new("Completions")
@@ -2277,7 +2359,7 @@ impl App {
                     match fs::read_to_string(&hit.path) {
                         Ok(mut text) if text.get(hit.start..hit.end) == Some(hit.matched.as_str()) => {
                             text.replace_range(hit.start..hit.end, &replacement);
-                            match fs::write(&hit.path, text) {
+                            match fsutil::write_atomic(&hit.path, text.as_bytes()) {
                                 Ok(()) => {
                                     self.git.poke();
                                     self.workspace_search.remove(&hit);
@@ -2340,7 +2422,7 @@ impl App {
                     self.say(format!("Search results in {} are out of date; refresh and try again.", display_name(&path)));
                     continue;
                 };
-                if let Err(error) = fs::write(&path, updated) {
+                if let Err(error) = fsutil::write_atomic(&path, updated.as_bytes()) {
                     self.say(format!("Could not replace in {}: {error}", display_name(&path)));
                     continue;
                 }
@@ -2553,7 +2635,7 @@ impl App {
                 if !is_root {
                     spec.push(None);
                     spec.push(Some(("Rename…", "drive_file_rename_outline", TreeAct::Rename(t.clone()))));
-                    spec.push(Some(("Delete…", "delete", TreeAct::Delete(t.clone()))));
+                    spec.push(Some(("Move to Trash", "delete", TreeAct::Delete(t.clone()))));
                 }
                 spec.push(None);
                 spec.push(Some(("Copy Path", "content_copy", TreeAct::CopyPath(t.clone()))));
@@ -2564,7 +2646,7 @@ impl App {
                 spec.push(Some(("Open", "file_open", TreeAct::Open(t.clone()))));
                 spec.push(None);
                 spec.push(Some(("Rename…", "drive_file_rename_outline", TreeAct::Rename(t.clone()))));
-                spec.push(Some(("Delete…", "delete", TreeAct::Delete(t.clone()))));
+                spec.push(Some(("Move to Trash", "delete", TreeAct::Delete(t.clone()))));
                 spec.push(None);
                 spec.push(Some(("Copy Path", "content_copy", TreeAct::CopyPath(t.clone()))));
                 spec.push(Some(("Copy Relative Path", "content_copy", TreeAct::CopyRelPath(t.clone()))));
@@ -3022,19 +3104,25 @@ impl App {
         // Run what is on screen, not what was last saved.
         if let Some(i) = self.docs.iter().position(|d| Some(d.id) == self.panes.active_tab().map(|t| t.doc_id())) {
             if let (true, Some(p)) = (self.docs[i].dirty, self.docs[i].path.clone()) {
-                let _ = self.docs[i].save_to(&p);
+                if let Err(e) = self.docs[i].save_to(&p) {
+                    self.docs[i].conflict_prompted = false;
+                    self.say(format!("Not run, could not save: {e}"));
+                    return;
+                }
             }
         }
         let file = match self.panes.active_tab() {
             Some(Tab::Doc(id) | Tab::Preview(id)) => self.docs.iter().find(|d| d.id == id).and_then(|d| d.path.clone()),
             _ => None,
         };
-        match run::detect(self.explorer.root.as_deref(), file.as_deref()) {
+        let shell = run::Shell::from_program(&crate::terminal::default_shell().0);
+        match run::detect(self.explorer.root.as_deref(), file.as_deref(), shell) {
             None => self.say("Nothing to run here. Open a runnable file or a project folder."),
             Some(Plan::Browser(p)) => match run::open_in_browser(&p) {
                 Ok(()) => self.say(format!("Opened {} in your browser", display_name(&p))),
                 Err(e) => self.say(e),
             },
+            Some(Plan::Refused(why)) => self.say(why),
             Some(Plan::Shell { command, cwd, label }) => {
                 let editor_pane = self.panes.focused;
                 let existing = self.run_terminal.filter(|id| self.panels.iter().any(|p| p.id() == *id));
@@ -4299,17 +4387,49 @@ impl App {
                     let idx = self.docs.iter().position(|d| d.id == doc_id);
                     match (reason, idx) {
                         (DialogCloseReason::Action(1), Some(i)) => self.close_doc(i),
-                        (DialogCloseReason::Action(2), Some(i)) => {
-                            if self.save_doc(i) {
+                        (DialogCloseReason::Action(2), Some(i))
+                            if self.save_doc(i) => {
                                 self.close_doc(i);
                             }
-                        }
                         _ => {}
                     }
                     None
                 } else {
                     Some(Dialog::ConfirmClose(doc_id))
                 }
+            }
+            Dialog::DiskChanged(doc_id) => {
+                let i = self.docs.iter().position(|d| d.id == doc_id)?;
+                if !self.docs[i].disk_conflict {
+                    return None;
+                }
+                let name = self.docs[i].name();
+                let exists = self.docs[i].path.as_ref().is_some_and(|p| p.exists());
+                let text = if exists {
+                    format!("“{name}” was changed by another program, and you have unsaved edits.")
+                } else {
+                    format!("“{name}” was deleted or moved, and you have it open with unsaved edits.")
+                };
+                let mut dialog = MaterialDialog::new(Id::unique("dlg_disk"), "File changed on disk", &mut open)
+                    .supporting_text(text)
+                    .text_action("Decide later", || {});
+                if exists {
+                    dialog = dialog.destructive_action("Use disk version", || {});
+                }
+                let r = dialog.filled_action("Save mine", || {}).show(ctx);
+                let Some(reason) = r.close_reason else {
+                    return Some(Dialog::DiskChanged(doc_id));
+                };
+                let save_mine = DialogCloseReason::Action(if exists { 2 } else { 1 });
+                if reason == save_mine {
+                    self.docs[i].keep_mine();
+                    self.save_doc(i);
+                } else if exists && reason == DialogCloseReason::Action(1) {
+                    if let Err(e) = self.docs[i].reload_from_disk() {
+                        self.say(format!("Could not reload: {e}"));
+                    }
+                }
+                None
             }
             Dialog::ConfirmQuit => {
                 let count = self.docs.iter().filter(|d| d.dirty).count();
@@ -4325,7 +4445,7 @@ impl App {
                 if let Some(reason) = r.close_reason {
                     if reason == DialogCloseReason::Action(1) {
                         self.allow_quit = true;
-                        storage::recovery_clear_all();
+                        storage::recovery_discard_own();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     None
@@ -4335,20 +4455,24 @@ impl App {
             }
             Dialog::ConfirmDelete(path) => {
                 let what = if path.is_dir() { "folder and everything in it" } else { "file" };
-                let r = MaterialDialog::new(Id::unique("dlg_delete"), "Delete permanently?", &mut open)
+                let r = MaterialDialog::new(Id::unique("dlg_delete"), "Move to Trash?", &mut open)
                     .icon("delete")
                     .supporting_text(format!(
-                        "“{}” (a {what}) will be deleted from disk. This cannot be undone.",
+                        "“{}” (a {what}) will be moved to the Trash / Recycle Bin.",
                         display_name(&path)
                     ))
                     .text_action("Cancel", || {})
-                    .destructive_action("Delete", || {})
+                    .destructive_action("Move to Trash", || {})
                     .show(ctx);
                 if let Some(reason) = r.close_reason {
                     if reason == DialogCloseReason::Action(1) {
                         match self.delete_entry(&path) {
-                            Ok(()) => self.say(format!("Deleted {}", display_name(&path))),
-                            Err(e) => self.say(format!("Could not delete: {e}")),
+                            Ok(0) => self.say(format!("Moved {} to Trash", display_name(&path))),
+                            Ok(_) => self.say(format!(
+                                "Moved {} to Trash. Unsaved tabs were kept open.",
+                                display_name(&path)
+                            )),
+                            Err(e) => self.say(format!("Could not move to Trash: {e}")),
                         }
                     }
                     None
@@ -4471,6 +4595,7 @@ impl App {
             Dialog::Recover => {
                 let names: Vec<String> = self
                     .recovered
+                    .docs
                     .iter()
                     .map(|r| match &r.path {
                         Some(p) => display_name(Path::new(p)),
@@ -4500,8 +4625,7 @@ impl App {
                         None
                     }
                     Some(DialogCloseReason::Action(0)) => {
-                        self.recovered.clear();
-                        storage::recovery_clear_all();
+                        self.recovered.delete();
                         None
                     }
                     _ => Some(Dialog::Recover),
@@ -4671,5 +4795,21 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist(true);
+        storage::recovery_release();
+    }
+}
+#[cfg(test)]
+mod lsp_edit_tests {
+    use super::apply_lsp_edits;
+    use serde_json::json;
+
+    fn edit(from: u64, to: u64, text: &str) -> serde_json::Value {
+        json!({"range": {"start": {"line": 0, "character": from}, "end": {"line": 0, "character": to}}, "newText": text})
+    }
+
+    #[test]
+    fn edits_apply_back_to_front_and_keep_insert_order() {
+        let edits = [edit(0, 0, "a"), edit(0, 0, "b"), edit(0, 1, "X"), edit(2, 3, "Z")];
+        assert_eq!(apply_lsp_edits("123", &edits), "abX2Z");
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, Sender};
 
 use eframe::egui::{self, RichText};
 use serde_json::{json, Value};
@@ -249,8 +249,7 @@ impl Debugger {
                     "output" => {
                         if let Some(text) = message.pointer("/body/output").and_then(Value::as_str)
                         {
-                            self.output.push(text.to_owned());
-                            self.output.truncate(200);
+                            push_output(&mut self.output, text);
                         }
                     }
                     "terminated" | "exited" => {
@@ -411,6 +410,15 @@ impl Debugger {
     }
 }
 
+const MAX_OUTPUT: usize = 200;
+
+/// Appends a message, dropping the oldest beyond the limit.
+fn push_output(output: &mut Vec<String>, text: &str) {
+    output.push(text.to_owned());
+    let extra = output.len().saturating_sub(MAX_OUTPUT);
+    output.drain(..extra);
+}
+
 struct Client {
     tx: Sender<Value>,
     rx: Receiver<Value>,
@@ -494,11 +502,8 @@ impl Client {
 
     fn poll(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
-        loop {
-            match self.rx.try_recv() {
-                Ok(message) => out.push(message),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
+        while let Ok(message) = self.rx.try_recv() {
+            out.push(message);
         }
         out
     }
@@ -553,6 +558,17 @@ mod tests {
         assert_eq!(value["program"], "/work/main.rs");
         assert_eq!(value["cwd"], "/work");
         assert_eq!(value["args"][0], "/work/main.rs");
+    }
+
+    #[test]
+    fn output_keeps_the_newest_messages() {
+        let mut out = Vec::new();
+        for i in 0..MAX_OUTPUT + 5 {
+            push_output(&mut out, &i.to_string());
+        }
+        assert_eq!(out.len(), MAX_OUTPUT);
+        assert_eq!(out[0], "5");
+        assert_eq!(out.last().unwrap(), "204");
     }
 
     #[test]

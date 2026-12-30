@@ -19,7 +19,7 @@ pub struct Diag {
 pub fn check(lang: Lang, text: &str) -> Vec<Diag> {
     let mut d = match lang {
         Lang::Json => check_json(text),
-        Lang::Js => check_brackets(text, lang, true),
+        Lang::Js | Lang::Ts => check_brackets(text, lang, true),
         Lang::Css => check_brackets(text, lang, false),
         Lang::Python => {
             let mut v = check_brackets(text, lang, false);
