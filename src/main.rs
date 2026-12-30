@@ -18,6 +18,7 @@ mod fsutil;
 mod git;
 mod gitview;
 mod highlight;
+mod hold;
 mod layout;
 mod lsp;
 mod md;

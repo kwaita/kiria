@@ -22,6 +22,11 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
         run: cargo test --locked
+      - name: Test against a real Python language server and debugger
+        run: |
+          python3 -m venv /tmp/tools
+          /tmp/tools/bin/pip install basedpyright==1.40.3 debugpy==1.8.23
+          PATH=/tmp/tools/bin:$PATH cargo test --locked -- --ignored
 
   build:
     needs: check

@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -206,7 +207,11 @@ pub struct App {
     lsp_requests: HashMap<(PathBuf, crate::highlight::Lang, u64), LspRequestContext>,
     lsp_completion: Option<CompletionPopup>,
     lsp_info: Option<String>,
-    lsp_diagnostics: Vec<String>,
+    lsp_diags: HashMap<PathBuf, Vec<lsp::Diag>>,
+    /// Bumped whenever `lsp_diags` changes.
+    lsp_diags_gen: u64,
+    /// Per document: the diagnostics placed in its text at (rev, generation).
+    lsp_marks: HashMap<u64, (u64, u64, Arc<Vec<lsp::Mark>>)>,
     media: Vec<Media>,
     panels: Vec<Panel>,
     /// Documents whose tab is pinned (kept in front, not closable by accident).
@@ -259,55 +264,6 @@ fn apply_search_replacements(
     Some(updated)
 }
 
-fn format_lsp_diagnostic(diagnostic: &serde_json::Value) -> Option<String> {
-    let message = diagnostic.get("message")?.as_str()?;
-    let mut details = Vec::new();
-
-    if let Some(severity) = diagnostic.get("severity").and_then(serde_json::Value::as_u64) {
-        let label = match severity {
-            1 => "Error",
-            2 => "Warning",
-            3 => "Information",
-            4 => "Hint",
-            _ => "Diagnostic",
-        };
-        details.push(label.to_owned());
-    }
-
-    if let Some(start) = diagnostic
-        .get("range")
-        .and_then(|range| range.get("start"))
-    {
-        if let (Some(line), Some(character)) = (
-            start.get("line").and_then(serde_json::Value::as_u64),
-            start.get("character").and_then(serde_json::Value::as_u64),
-        ) {
-            details.push(format!(
-                "{}:{}",
-                line.saturating_add(1),
-                character.saturating_add(1)
-            ));
-        }
-    }
-
-    if let Some(source) = diagnostic.get("source").and_then(serde_json::Value::as_str) {
-        details.push(source.to_owned());
-    }
-    if let Some(code) = diagnostic.get("code").filter(|code| !code.is_null()) {
-        details.push(
-            code.as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| code.to_string()),
-        );
-    }
-
-    if details.is_empty() {
-        Some(message.to_owned())
-    } else {
-        Some(format!("[{}] {message}", details.join(" · ")))
-    }
-}
-
 impl App {
     pub fn new(
         settings: Settings,
@@ -350,7 +306,9 @@ impl App {
             lsp_requests: HashMap::new(),
             lsp_completion: None,
             lsp_info: None,
-            lsp_diagnostics: Vec::new(),
+            lsp_diags: HashMap::new(),
+            lsp_diags_gen: 0,
+            lsp_marks: HashMap::new(),
             media: Vec::new(),
             panels: Vec::new(),
             pinned: Default::default(),
@@ -534,6 +492,21 @@ impl App {
         }
     }
 
+    /// Lets go of every held file, before we (or Git) rename, move, delete or
+    /// rewrite files. The next frame takes the holds again.
+    fn release_holds(&mut self) {
+        for d in &mut self.docs {
+            d.release_hold();
+        }
+    }
+
+    fn sync_holds(&mut self) {
+        let enabled = self.settings.hold_unsaved_files && self.git.busy.is_none() && !self.allow_quit;
+        for d in &mut self.docs {
+            d.sync_hold(enabled);
+        }
+    }
+
     /// Picks up changes other programs made to open files, and asks about
     /// the ones that collide with unsaved edits.
     fn check_disk(&mut self) {
@@ -564,6 +537,7 @@ impl App {
     fn background_work(&mut self) {
         let now = Instant::now();
         self.check_disk();
+        self.sync_holds();
 
         if self.settings.autosave {
             let delay = Duration::from_secs_f32(self.settings.autosave_delay_secs);
@@ -854,7 +828,11 @@ impl App {
                     }
                     self.docs[index].conflict_prompted = false;
                 } else {
-                    self.say(format!("Could not save: {e}"));
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        self.say("Could not save: the file is read-only or busy (another window may hold unsaved edits).");
+                    } else {
+                        self.say(format!("Could not save: {e}"));
+                    }
                 }
                 false
             }
@@ -1077,6 +1055,8 @@ impl App {
     }
 
     fn git_act(&mut self, ctx: &egui::Context, act: GitAct) {
+        // Git may need to replace any of them.
+        self.release_holds();
         match act {
             GitAct::Open(p) => self.open_path(&p),
             GitAct::Resolve(change) => self.open_merge(&change),
@@ -1236,6 +1216,7 @@ impl App {
         match target {
             Some(ch) => {
                 let abs = root.join(&ch.path);
+                self.release_holds();
                 self.git.start_op(ctx, "Discarding…", move || OpDone {
                     result: git::discard_file(&root, &ch, has_commits),
                     touched: Touched::Discarded(vec![abs]),
@@ -1243,6 +1224,7 @@ impl App {
                 });
             }
             None => {
+                self.release_holds();
                 self.git.start_op(ctx, "Discarding…", move || OpDone {
                     result: git::discard_all(&root, has_commits),
                     touched: Touched::DiscardedAll,
@@ -1340,6 +1322,7 @@ impl App {
     }
 
     fn rename_entry(&mut self, old: &Path, name: &str) -> Result<(), String> {
+        self.release_holds();
         valid_name(name)?;
         let new = old
             .parent()
@@ -1369,6 +1352,7 @@ impl App {
     /// Moves a file or folder to the system Trash / Recycle Bin. Tabs with
     /// unsaved edits stay open; returns how many did.
     fn delete_entry(&mut self, path: &Path) -> Result<usize, String> {
+        self.release_holds();
         trash::delete(path).map_err(|e| e.to_string())?;
         let mut kept = 0;
         for i in (0..self.docs.len()).rev() {
@@ -1429,6 +1413,7 @@ impl App {
 
     /// Moves a file or folder (drag and drop in the explorer) and keeps open tabs pointing at it.
     fn move_path(&mut self, src: &Path, dst_dir: &Path) {
+        self.release_holds();
         let Some(name) = src.file_name() else { return };
         let dst = dst_dir.join(name);
         if src.parent() == Some(dst_dir) || dst_dir.starts_with(src) {
@@ -1584,7 +1569,17 @@ impl App {
             Action::DebugStepOver => self.debugger_action(debugger::Action::StepOver),
             Action::DebugStepInto => self.debugger_action(debugger::Action::StepInto),
             Action::DebugStepOut => self.debugger_action(debugger::Action::StepOut),
-            Action::DebugToggleBreakpoint => self.debugger_action(debugger::Action::ToggleBreakpoint(self.cursor_info.0)),
+            Action::DebugToggleBreakpoint => {
+                let path = self
+                    .panes
+                    .active_tab()
+                    .and_then(|tab| self.docs.iter().find(|d| d.id == tab.doc_id()))
+                    .and_then(|d| d.path.clone());
+                match path {
+                    Some(p) => self.debugger_action(debugger::Action::ToggleBreakpoint(p, self.cursor_info.0)),
+                    None => self.say("Save this file before adding breakpoints."),
+                }
+            }
             Action::StopRun => {
                 let id = self.run_terminal;
                 if let Some(Panel::Term(t)) = self.panels.iter_mut().find(|p| Some(p.id()) == id) {
@@ -2130,21 +2125,42 @@ impl App {
         }
     }
 
+    /// The server's problems for a document, placed in its current text.
+    fn lsp_marks_for(&mut self, index: usize) -> Arc<Vec<lsp::Mark>> {
+        let d = &self.docs[index];
+        if let Some((rev, generation, marks)) = self.lsp_marks.get(&d.id) {
+            if *rev == d.rev && *generation == self.lsp_diags_gen {
+                return marks.clone();
+            }
+        }
+        let diags = d
+            .path
+            .as_deref()
+            .filter(|_| self.settings.lsp_enabled && !self.lsp_diags.is_empty())
+            .and_then(|p| self.lsp_diags.get(&lsp::diag_key(p)));
+        let marks = Arc::new(diags.map_or_else(Vec::new, |v| lsp::marks(&d.text, v)));
+        self.lsp_marks.insert(d.id, (d.rev, self.lsp_diags_gen, marks.clone()));
+        marks
+    }
+
+    fn clear_diagnostics(&mut self) {
+        if !self.lsp_diags.is_empty() {
+            self.lsp_diags.clear();
+            self.lsp_diags_gen += 1;
+        }
+    }
+
     fn lsp_tick(&mut self) {
         for event in self.lsp.poll() {
             if event.method.as_deref() == Some("textDocument/publishDiagnostics") {
-                self.lsp_diagnostics = event
-                    .params
-                    .as_ref()
-                    .and_then(|p| p.get("diagnostics"))
-                    .and_then(serde_json::Value::as_array)
-                    .map(|diagnostics| {
-                        diagnostics
-                            .iter()
-                            .filter_map(format_lsp_diagnostic)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                if let Some((path, diags)) = event.params.as_ref().and_then(lsp::parse_diagnostics) {
+                    if diags.is_empty() {
+                        self.lsp_diags.remove(&path);
+                    } else {
+                        self.lsp_diags.insert(path, diags);
+                    }
+                    self.lsp_diags_gen += 1;
+                }
                 continue;
             }
             let Some(id) = event.id else { continue };
@@ -2464,8 +2480,15 @@ impl App {
             }
             return;
         }
-        let line = self.cursor_info.0;
-        if let Err(error) = self.debugger.action(action, line) {
+        if let debugger::Action::Goto(path, line) = &action {
+            self.open_path(path);
+            if let Some(d) = self.docs.iter_mut().find(|d| d.path.as_ref() == Some(path)) {
+                let at = d.text.split_inclusive('\n').take(line - 1).map(|l| l.chars().count()).sum();
+                d.jump = Some(Jump { start: at, end: at, select: true, focus: true });
+            }
+            return;
+        }
+        if let Err(error) = self.debugger.action(action) {
             self.say(error);
         }
     }
@@ -2524,7 +2547,12 @@ impl App {
         }
 
         if self.side_tab == SideTab::Debug {
-            let actions = self.debugger.ui(ui, self.cursor_info.0);
+            let current = self
+                .panes
+                .active_tab()
+                .and_then(|tab| self.docs.iter().find(|d| d.id == tab.doc_id()))
+                .and_then(|d| Some((d.path.clone()?, self.cursor_info.0)));
+            let actions = self.debugger.ui(ui, current.as_ref().map(|(p, l)| (p.as_path(), *l)));
             for action in actions {
                 self.debugger_action(action);
             }
@@ -2959,6 +2987,13 @@ impl App {
         } else {
             None
         };
+        let marks = self.lsp_marks_for(idx);
+        let path = self.docs[idx].path.clone();
+        let no_breakpoints = Default::default();
+        let breakpoints = path
+            .as_deref()
+            .map(|p| self.debugger.breakpoints_in(p).unwrap_or(&no_breakpoints));
+        let lines_before = self.docs[idx].text.bytes().filter(|b| *b == b'\n').count() + 1;
         let params = editor::Params {
             font_size: self.settings.font_size,
             highlight: self.settings.syntax_highlighting,
@@ -2985,12 +3020,26 @@ impl App {
             bracket_match: self.settings.bracket_match,
             show_markers: self.settings.show_change_markers,
             show_diagnostics: self.settings.show_diagnostics,
+            lsp: if self.settings.show_diagnostics { &marks } else { &[] },
+            breakpoints,
         };
         let doc = &mut self.docs[idx];
         let out = editor::show(ui, doc, &params, cmd, focus);
         if out.changed {
             doc.touch();
         }
+        if let Some(path) = path.as_deref() {
+            if out.lines != lines_before {
+                let delta = out.lines as isize - lines_before as isize;
+                self.debugger.shift_breakpoints(path, out.line, delta);
+            }
+            if let Some(line) = out.gutter_clicked {
+                if let Err(e) = self.debugger.action(debugger::Action::ToggleBreakpoint(path.to_path_buf(), line)) {
+                    self.say(e);
+                }
+            }
+        }
+        let doc = &mut self.docs[idx];
         if self.settings.lsp_enabled {
             if let (Some(path), Some(root)) = (
                 doc.path.as_deref(),
@@ -3068,6 +3117,7 @@ impl App {
             }
             Some(DiffAct::RevertHunk(patch)) => {
                 let Some(root) = self.git.root().map(Path::to_path_buf) else { return };
+                self.release_holds();
                 self.git.start_op(&ctx, "Reverting…", move || OpDone {
                     result: git::revert_hunk(&root, &patch),
                     touched: Touched::External,
@@ -3650,6 +3700,7 @@ impl App {
         let muted = theme::color(&ctx, ColorRole::OnSurfaceVariant);
         let strong = theme::color(&ctx, ColorRole::OnSurface);
         let txt = |s: String, col: Color32| RichText::new(s).size(12.5).color(col);
+        let mut problem_jump = None;
 
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 18.0;
@@ -3725,9 +3776,26 @@ impl App {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(6.0);
-                if !self.lsp_diagnostics.is_empty() {
-                    ui.label(txt(format!("{} LSP issues", self.lsp_diagnostics.len()), Color32::from_rgb(0xE5, 0x39, 0x35)))
-                        .on_hover_text(self.lsp_diagnostics.join("\n"));
+                if let Some((_, _, marks)) = self.lsp_marks.get(&doc.id).filter(|m| !m.2.is_empty()) {
+                    let errors = marks.iter().filter(|m| m.severity == 1).count();
+                    let warnings = marks.iter().filter(|m| m.severity == 2).count();
+                    let color = if errors > 0 {
+                        Color32::from_rgb(0xE5, 0x39, 0x35)
+                    } else {
+                        Color32::from_rgb(0xF0, 0xA0, 0x30)
+                    };
+                    let list: Vec<String> =
+                        marks.iter().take(20).map(|m| format!("Line {}: {}", m.line + 1, m.message)).collect();
+                    let label = format!("{errors} errors, {warnings} warnings");
+                    let chip = ui
+                        .add(egui::Label::new(txt(label, color)).sense(Sense::click()))
+                        .on_hover_text(list.join("\n"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if chip.clicked() {
+                        // The next one after the caret, wrapping around.
+                        let next = marks.iter().find(|m| m.start > doc.cursor_char).or(marks.first());
+                        problem_jump = next.map(|m| (doc.id, m.start));
+                    }
                 }
                 if let Some(info) = &self.lsp_info {
                     ui.label(txt("LSP hover".into(), theme::color(&ctx, ColorRole::Primary)))
@@ -3767,6 +3835,11 @@ impl App {
                 ));
             });
         });
+        if let Some((id, at)) = problem_jump {
+            if let Some(d) = self.docs.iter_mut().find(|d| d.id == id) {
+                d.jump = Some(Jump { start: at, end: at, select: true, focus: true });
+            }
+        }
     }
 
     fn welcome(&mut self, ui: &mut egui::Ui) -> Vec<Action> {
@@ -4078,6 +4151,14 @@ fn settings_ui(ui: &mut egui::Ui, s: &mut Settings, tab: &mut SettingsTab) {
                             );
                         });
                         hint(ui, "Only files that already have a path are written. Untitled files are never written without asking.");
+                        ui.add_space(18.0);
+                        section(ui, "Unsaved files");
+                        ui.add(egui_material3::switch(&mut s.hold_unsaved_files).text("Stop other programs saving over unsaved files"));
+                        hint(ui, if cfg!(windows) {
+                            "While a file has unsaved edits, other programs get an error if they try to save it. With autosave on this only lasts until the autosave."
+                        } else {
+                            "While a file has unsaved edits it is made read-only, so most editors refuse to save it. Some can force it. With autosave on this only lasts until the autosave."
+                        });
                         ui.add_space(18.0);
                         section(ui, "Crash recovery");
                         hint(ui, "Unsaved changes are snapshotted in the background. If Kiria closes unexpectedly you are offered to restore them on the next start.");
@@ -4567,6 +4648,7 @@ impl App {
                             let name = p.input.trim().to_string();
                             match self.git.root().map(Path::to_path_buf) {
                                 Some(root) if !name.is_empty() && !name.contains(char::is_whitespace) => {
+                                    self.release_holds();
                                     self.git.start_op(ctx, "Creating branch…", move || OpDone {
                                         result: git::create_branch(&root, &name),
                                         touched: Touched::External,
@@ -4741,7 +4823,10 @@ impl eframe::App for App {
         self.discord_tick();
         if !self.settings.lsp_enabled {
             self.lsp.clear();
+            self.clear_diagnostics();
         } else {
+            let open = self.docs.iter().filter_map(|d| d.path.as_deref()).collect();
+            self.lsp.retain_documents(&open);
             self.lsp_tick();
         }
 
@@ -4795,6 +4880,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist(true);
+        self.release_holds();
         storage::recovery_release();
     }
 }

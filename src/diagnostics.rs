@@ -32,7 +32,8 @@ pub fn check(lang: Lang, text: &str) -> Vec<Diag> {
         Lang::Rust | Lang::Sql => check_brackets(text, lang, false),
         Lang::Toml => check_toml(text),
         Lang::Yaml => check_yaml(text),
-        Lang::Shell | Lang::Markdown | Lang::None => Vec::new(),
+        // Left to language servers.
+        Lang::Shell | Lang::Markdown | Lang::Code(_) | Lang::None => Vec::new(),
     };
     for x in &mut d {
         clamp_to_line(text, x);

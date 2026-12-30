@@ -14,8 +14,173 @@ use egui_material3::ColorRole;
 
 use crate::theme;
 
+/// Languages that share the generic highlighter.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Code {
+    C,
+    Cpp,
+    CSharp,
+    Java,
+    Kotlin,
+    Go,
+    Swift,
+    Php,
+    Ruby,
+    Lua,
+    Dockerfile,
+}
+
+impl Code {
+    fn from_ext(ext: &str) -> Option<Code> {
+        Some(match ext {
+            "c" | "h" => Code::C,
+            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "c++" => Code::Cpp,
+            "cs" | "csharp" => Code::CSharp,
+            "java" => Code::Java,
+            "kt" | "kts" | "kotlin" => Code::Kotlin,
+            "go" | "golang" => Code::Go,
+            "swift" => Code::Swift,
+            "php" => Code::Php,
+            "rb" | "ruby" => Code::Ruby,
+            "lua" => Code::Lua,
+            "dockerfile" => Code::Dockerfile,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Code::C => "C",
+            Code::Cpp => "C++",
+            Code::CSharp => "C#",
+            Code::Java => "Java",
+            Code::Kotlin => "Kotlin",
+            Code::Go => "Go",
+            Code::Swift => "Swift",
+            Code::Php => "PHP",
+            Code::Ruby => "Ruby",
+            Code::Lua => "Lua",
+            Code::Dockerfile => "Dockerfile",
+        }
+    }
+
+    pub fn language_id(self) -> &'static str {
+        match self {
+            Code::C => "c",
+            Code::Cpp => "cpp",
+            Code::CSharp => "csharp",
+            Code::Java => "java",
+            Code::Kotlin => "kotlin",
+            Code::Go => "go",
+            Code::Swift => "swift",
+            Code::Php => "php",
+            Code::Ruby => "ruby",
+            Code::Lua => "lua",
+            Code::Dockerfile => "dockerfile",
+        }
+    }
+
+    fn grammar(self) -> Generic {
+        const SLASHES: Generic = Generic {
+            line_comments: &["//"],
+            block: Some(("/*", "*/")),
+            keywords: &[],
+            constants: &["true", "false", "null"],
+            ci: false,
+            rust: false,
+            shell: false,
+            preprocessor: false,
+            backtick: false,
+            triple: false,
+        };
+        const HASH: Generic = Generic { line_comments: &["#"], block: None, ..SLASHES };
+        match self {
+            Code::C => Generic { keywords: C_KEYWORDS, constants: &["NULL", "true", "false"], preprocessor: true, ..SLASHES },
+            Code::Cpp => Generic { keywords: CPP_KEYWORDS, constants: &["NULL", "true", "false", "nullptr"], preprocessor: true, ..SLASHES },
+            Code::CSharp => Generic { keywords: CSHARP_KEYWORDS, preprocessor: true, triple: true, ..SLASHES },
+            Code::Java => Generic { keywords: JAVA_KEYWORDS, triple: true, ..SLASHES },
+            Code::Kotlin => Generic { keywords: KOTLIN_KEYWORDS, triple: true, ..SLASHES },
+            Code::Go => Generic { keywords: GO_KEYWORDS, constants: &["true", "false", "nil", "iota"], backtick: true, ..SLASHES },
+            Code::Swift => Generic { keywords: SWIFT_KEYWORDS, constants: &["true", "false", "nil"], triple: true, ..SLASHES },
+            Code::Php => Generic { line_comments: &["//", "#"], keywords: PHP_KEYWORDS, ci: true, ..SLASHES },
+            Code::Ruby => Generic { block: Some(("=begin", "=end")), keywords: RUBY_KEYWORDS, constants: &["true", "false", "nil"], ..HASH },
+            Code::Lua => Generic { line_comments: &["--"], block: Some(("--[[", "]]")), keywords: LUA_KEYWORDS, constants: &["true", "false", "nil"], ..SLASHES },
+            Code::Dockerfile => Generic { keywords: DOCKER_KEYWORDS, shell: true, ..HASH },
+        }
+    }
+}
+
+const C_KEYWORDS: &[&str] = &[
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else", "enum", "extern",
+    "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return", "short", "signed",
+    "sizeof", "static", "struct", "switch", "typedef", "union", "unsigned", "void", "volatile", "while", "bool",
+];
+const CPP_KEYWORDS: &[&str] = &[
+    "auto", "bool", "break", "case", "catch", "char", "class", "const", "constexpr", "continue", "decltype",
+    "default", "delete", "do", "double", "else", "enum", "explicit", "extern", "final", "float", "for", "friend",
+    "goto", "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "operator", "override",
+    "private", "protected", "public", "return", "short", "signed", "sizeof", "static", "struct", "switch",
+    "template", "this", "throw", "try", "typedef", "typename", "union", "unsigned", "using", "virtual", "void",
+    "volatile", "while", "co_await", "co_return", "co_yield", "concept", "requires",
+];
+const CSHARP_KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "base", "bool", "break", "byte", "case", "catch", "char", "class", "const",
+    "continue", "decimal", "default", "delegate", "do", "double", "else", "enum", "event", "explicit", "extern",
+    "finally", "float", "for", "foreach", "goto", "if", "implicit", "in", "int", "interface", "internal", "is",
+    "lock", "long", "namespace", "new", "object", "operator", "out", "override", "params", "private",
+    "protected", "public", "readonly", "record", "ref", "return", "sealed", "short", "sizeof", "static",
+    "string", "struct", "switch", "this", "throw", "try", "typeof", "uint", "ulong", "unsafe", "using", "var",
+    "virtual", "void", "volatile", "while", "yield",
+];
+const JAVA_KEYWORDS: &[&str] = &[
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class", "continue", "default",
+    "do", "double", "else", "enum", "extends", "final", "finally", "float", "for", "if", "implements", "import",
+    "instanceof", "int", "interface", "long", "native", "new", "package", "private", "protected", "public",
+    "record", "return", "short", "static", "super", "switch", "synchronized", "this", "throw", "throws",
+    "transient", "try", "var", "void", "volatile", "while", "yield", "sealed", "permits",
+];
+const KOTLIN_KEYWORDS: &[&str] = &[
+    "as", "break", "by", "catch", "class", "companion", "const", "continue", "data", "do", "else", "enum",
+    "finally", "for", "fun", "if", "import", "in", "init", "interface", "internal", "is", "lateinit", "object",
+    "open", "override", "package", "private", "protected", "public", "return", "sealed", "super", "suspend",
+    "this", "throw", "try", "typealias", "val", "var", "when", "where", "while",
+];
+const GO_KEYWORDS: &[&str] = &[
+    "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "for", "func", "go",
+    "goto", "if", "import", "interface", "map", "package", "range", "return", "select", "struct", "switch",
+    "type", "var",
+];
+const SWIFT_KEYWORDS: &[&str] = &[
+    "actor", "as", "associatedtype", "async", "await", "break", "case", "catch", "class", "continue", "default",
+    "defer", "do", "else", "enum", "extension", "fallthrough", "fileprivate", "for", "func", "guard", "if",
+    "import", "in", "init", "inout", "internal", "is", "let", "open", "operator", "private", "protocol",
+    "public", "repeat", "return", "self", "static", "struct", "subscript", "super", "switch", "throw", "throws",
+    "try", "typealias", "var", "where", "while",
+];
+const PHP_KEYWORDS: &[&str] = &[
+    "abstract", "and", "array", "as", "break", "case", "catch", "class", "clone", "const", "continue",
+    "declare", "default", "do", "echo", "else", "elseif", "empty", "enum", "extends", "final", "finally", "fn",
+    "for", "foreach", "function", "global", "if", "implements", "include", "instanceof", "interface", "isset",
+    "match", "namespace", "new", "or", "print", "private", "protected", "public", "readonly", "require",
+    "require_once", "return", "static", "switch", "throw", "trait", "try", "unset", "use", "while", "yield",
+];
+const RUBY_KEYWORDS: &[&str] = &[
+    "alias", "and", "begin", "break", "case", "class", "def", "defined", "do", "else", "elsif", "end", "ensure",
+    "for", "if", "in", "module", "next", "not", "or", "redo", "require", "rescue", "retry", "return", "self",
+    "super", "then", "undef", "unless", "until", "when", "while", "yield", "attr_accessor", "attr_reader",
+];
+const LUA_KEYWORDS: &[&str] = &[
+    "and", "break", "do", "else", "elseif", "end", "for", "function", "goto", "if", "in", "local", "not", "or",
+    "repeat", "return", "then", "until", "while",
+];
+const DOCKER_KEYWORDS: &[&str] = &[
+    "FROM", "RUN", "CMD", "LABEL", "EXPOSE", "ENV", "ADD", "COPY", "ENTRYPOINT", "VOLUME", "USER", "WORKDIR",
+    "ARG", "ONBUILD", "STOPSIGNAL", "HEALTHCHECK", "SHELL", "AS",
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Lang {
+    Code(Code),
     None,
     Html,
     Python,
@@ -50,7 +215,14 @@ impl Lang {
             "sh" | "bash" | "zsh" | "ksh" | "env" => Lang::Shell,
             "yml" | "yaml" => Lang::Yaml,
             "toml" => Lang::Toml,
-            _ => Lang::None,
+            _ => {
+                let name = path.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_lowercase());
+                if name.is_some_and(|n| n == "dockerfile" || n.starts_with("dockerfile.")) {
+                    Lang::Code(Code::Dockerfile)
+                } else {
+                    Code::from_ext(&ext).map_or(Lang::None, Lang::Code)
+                }
+            }
         }
     }
 
@@ -69,12 +241,13 @@ impl Lang {
             "sh" | "bash" | "shell" | "zsh" | "console" => Lang::Shell,
             "yaml" | "yml" => Lang::Yaml,
             "toml" => Lang::Toml,
-            _ => Lang::None,
+            other => Code::from_ext(other).map_or(Lang::None, Lang::Code),
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
+            Lang::Code(code) => code.name(),
             Lang::None => "Plain Text",
             Lang::Html => "HTML",
             Lang::Python => "Python",
@@ -143,6 +316,7 @@ fn lex_into(lang: Lang, text: &str, base: usize, out: &mut Vec<Span>) {
         Lang::Shell => lex_generic(text, base, out, &SHELL),
         Lang::Yaml => lex_yaml(text, base, out),
         Lang::Toml => lex_toml(text, base, out),
+        Lang::Code(code) => lex_generic(text, base, out, &code.grammar()),
     }
 }
 
@@ -768,6 +942,12 @@ struct Generic {
     ci: bool,
     rust: bool,
     shell: bool,
+    /// Lines starting with `#` are directives (C, C++, C#).
+    preprocessor: bool,
+    /// Back-quoted raw strings (Go).
+    backtick: bool,
+    /// `"""` strings spanning lines.
+    triple: bool,
 }
 
 const RUST: Generic = Generic {
@@ -782,6 +962,9 @@ const RUST: Generic = Generic {
     ci: false,
     rust: true,
     shell: false,
+    preprocessor: false,
+    backtick: false,
+    triple: false,
 };
 
 const SQL: Generic = Generic {
@@ -799,6 +982,9 @@ const SQL: Generic = Generic {
     ci: true,
     rust: false,
     shell: false,
+    preprocessor: false,
+    backtick: false,
+    triple: false,
 };
 
 const SHELL: Generic = Generic {
@@ -813,6 +999,9 @@ const SHELL: Generic = Generic {
     ci: false,
     rust: false,
     shell: true,
+    preprocessor: false,
+    backtick: false,
+    triple: false,
 };
 
 fn lex_generic(s: &str, base: usize, out: &mut Vec<Span>, g: &Generic) {
@@ -822,14 +1011,6 @@ fn lex_generic(s: &str, base: usize, out: &mut Vec<Span>, g: &Generic) {
     while i < b.len() {
         let c = b[i];
         // Comments.
-        if g.line_comments.iter().any(|lc| b[i..].starts_with(lc.as_bytes()))
-            && !(g.shell && i > 0 && (matches!(b[i - 1], b'$' | b'#' | b'{') || is_ident(b[i - 1])))
-        {
-            let e = line_end(b, i);
-            push(out, base, i, e, Kind::Comment);
-            i = e;
-            continue;
-        }
         if let Some((open, close)) = g.block {
             if b[i..].starts_with(open.as_bytes()) {
                 let e = find_bytes(b, close.as_bytes(), i + open.len()).map(|x| x + close.len()).unwrap_or(b.len());
@@ -838,7 +1019,35 @@ fn lex_generic(s: &str, base: usize, out: &mut Vec<Span>, g: &Generic) {
                 continue;
             }
         }
+        if g.line_comments.iter().any(|lc| b[i..].starts_with(lc.as_bytes()))
+            && !(g.shell && i > 0 && (matches!(b[i - 1], b'$' | b'#' | b'{') || is_ident(b[i - 1])))
+        {
+            let e = line_end(b, i);
+            push(out, base, i, e, Kind::Comment);
+            i = e;
+            continue;
+        }
+        if g.preprocessor && c == b'#' && s[..i].rsplit('\n').next().is_some_and(|l| l.trim().is_empty()) {
+            let mut e = skip_ws(b, i + 1);
+            while e < b.len() && b[e].is_ascii_alphabetic() {
+                e += 1;
+            }
+            push(out, base, i, e, Kind::Attr);
+            i = e;
+            continue;
+        }
+        if g.triple && b[i..].starts_with(b"\"\"\"") {
+            let e = find_bytes(b, b"\"\"\"", i + 3).map_or(b.len(), |x| x + 3);
+            push(out, base, i, e, Kind::String);
+            i = e;
+            continue;
+        }
         match c {
+            b'`' if g.backtick => {
+                let e = find_bytes(b, b"`", i + 1).map_or(b.len(), |x| x + 1);
+                push(out, base, i, e, Kind::String);
+                i = e;
+            }
             b'"' => {
                 let e = string_end(b, i, true);
                 push(out, base, i, e, Kind::String);
@@ -896,7 +1105,11 @@ fn lex_generic(s: &str, base: usize, out: &mut Vec<Span>, g: &Generic) {
                 i = j;
             }
             b'0'..=b'9' => {
-                let e = number_end(b, i);
+                let mut e = number_end(b, i);
+                // C++ digit separators: 1'000'000.
+                while g.preprocessor && b.get(e) == Some(&b'\'') && b.get(e + 1).is_some_and(u8::is_ascii_alphanumeric) {
+                    e = number_end(b, e + 1);
+                }
                 push(out, base, i, e, Kind::Number);
                 i = e;
                 prev_word.clear();
@@ -1756,5 +1969,44 @@ mod more_lang_tests {
                 assert!(sp.iter().all(|s| s.end <= t.len() && t.is_char_boundary(s.start) && t.is_char_boundary(s.end)), "{lang:?} {t:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+    use std::path::Path;
+
+    /// (kind, text) of every coloured span.
+    fn spans(lang: Lang, src: &str) -> Vec<(Kind, String)> {
+        let mut out = Vec::new();
+        lex_into(lang, src, 0, &mut out);
+        out.iter().map(|s| (s.kind, src[s.start..s.end].to_owned())).collect()
+    }
+
+    fn has(v: &[(Kind, String)], kind: Kind, text: &str) -> bool {
+        v.iter().any(|(k, t)| *k == kind && t == text)
+    }
+
+    #[test]
+    fn new_languages_are_detected_and_coloured() {
+        let lang = |p: &str| Lang::from_path(Some(Path::new(p)));
+        for (file, name) in [
+            ("a.c", "C"), ("a.hpp", "C++"), ("a.cs", "C#"), ("a.java", "Java"), ("a.kt", "Kotlin"),
+            ("a.go", "Go"), ("a.swift", "Swift"), ("a.php", "PHP"), ("a.rb", "Ruby"), ("a.lua", "Lua"),
+            ("Dockerfile", "Dockerfile"),
+        ] {
+            assert_eq!(lang(file).name(), name);
+        }
+        let c = spans(lang("a.c"), "#include <x.h>\nint n = 1'000; // hi\n");
+        assert!(has(&c, Kind::Attr, "#include") && has(&c, Kind::Keyword, "int"));
+        assert!(has(&c, Kind::Number, "1'000") && has(&c, Kind::Comment, "// hi"));
+        let go = spans(lang("a.go"), "func f() { s := `a\nb` }");
+        assert!(has(&go, Kind::Keyword, "func") && has(&go, Kind::String, "`a\nb`"));
+        let lua = spans(lang("a.lua"), "--[[ x\ny ]] local a -- z");
+        assert!(has(&lua, Kind::Comment, "--[[ x\ny ]]") && has(&lua, Kind::Keyword, "local"));
+        let kt = spans(lang("a.kt"), "val s = \"\"\"a \" b\"\"\" + 1");
+        assert!(has(&kt, Kind::String, "\"\"\"a \" b\"\"\"") && has(&kt, Kind::Number, "1"));
+        assert_eq!(Lang::from_tag("golang").name(), "Go");
     }
 }

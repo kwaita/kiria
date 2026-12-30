@@ -1,6 +1,6 @@
 //! Generic Debug Adapter Protocol client for installed DAP adapters.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -9,9 +9,10 @@ use eframe::egui::{self, RichText};
 use serde_json::{json, Value};
 
 use crate::highlight::Lang;
+use crate::lsp::plain_path;
 use crate::lsp::{read_frame, write_frame};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Action {
     Start,
     Continue,
@@ -19,12 +20,16 @@ pub enum Action {
     StepInto,
     StepOut,
     Stop,
-    ToggleBreakpoint(usize),
+    ToggleBreakpoint(PathBuf, usize),
+    /// Show this place in the editor.
+    Goto(PathBuf, usize),
 }
 
 pub struct Debugger {
     pub status: String,
-    pub breakpoints: BTreeSet<usize>,
+    /// 1-based lines per file. A file stays listed, possibly empty, until the
+    /// adapter has been told.
+    breakpoints: BTreeMap<PathBuf, BTreeSet<usize>>,
     pub frames: Vec<(String, usize, u64)>,
     pub variables: Vec<String>,
     pub output: Vec<String>,
@@ -39,7 +44,7 @@ impl Default for Debugger {
     fn default() -> Self {
         Self {
             status: "No active debug session".into(),
-            breakpoints: BTreeSet::new(),
+            breakpoints: BTreeMap::new(),
             frames: Vec::new(),
             variables: Vec::new(),
             output: Vec::new(),
@@ -91,7 +96,7 @@ impl Debugger {
             .as_object_mut()
             .unwrap()
             .entry("program")
-            .or_insert_with(|| Value::String(program.to_string_lossy().into_owned()));
+            .or_insert_with(|| Value::String(plain_path(program)));
         launch
             .as_object_mut()
             .unwrap()
@@ -150,7 +155,7 @@ impl Debugger {
             .request(command, arguments)
     }
 
-    pub fn action(&mut self, action: Action, current_line: usize) -> Result<(), String> {
+    pub fn action(&mut self, action: Action) -> Result<(), String> {
         match action {
             Action::Start => {
                 return Err("Use the Start Debugging command to choose the active file.".into())
@@ -164,19 +169,47 @@ impl Debugger {
             Action::StepInto => self.step("stepIn")?,
             Action::StepOut => self.step("stepOut")?,
             Action::Stop => self.stop(),
-            Action::ToggleBreakpoint(line) => {
-                if self.breakpoints.contains(&line) {
-                    self.breakpoints.remove(&line);
-                } else {
-                    self.breakpoints.insert(line.max(1));
+            Action::ToggleBreakpoint(path, line) => {
+                let lines = self.breakpoints.entry(path.clone()).or_default();
+                if !lines.remove(&line) {
+                    lines.insert(line.max(1));
                 }
                 if self.client.is_some() {
-                    self.update_breakpoints()?;
+                    self.send_breakpoints(&path)?;
                 }
             }
+            Action::Goto(..) => {} // handled by the app
         }
-        let _ = current_line;
         Ok(())
+    }
+
+    pub fn breakpoints_in(&self, path: &Path) -> Option<&BTreeSet<usize>> {
+        self.breakpoints.get(path)
+    }
+
+    /// Keeps breakpoints on their code when `delta` lines are inserted (or
+    /// removed) so that the caret ends up on `caret_line`.
+    pub fn shift_breakpoints(&mut self, path: &Path, caret_line: usize, delta: isize) {
+        let Some(lines) = self.breakpoints.get_mut(path) else { return };
+        // Lines after the one the edit started on move; removed ones vanish.
+        let start = caret_line.saturating_add_signed(-delta.max(0));
+        let moved = lines
+            .iter()
+            .filter_map(|&l| {
+                if l <= start {
+                    Some(l)
+                } else {
+                    let to = l.saturating_add_signed(delta);
+                    (to > start).then_some(to)
+                }
+            })
+            .collect();
+        if *lines != moved {
+            *lines = moved;
+            if self.client.is_some() {
+                let _ = self.send_breakpoints(path);
+            }
+        }
     }
 
     fn step(&mut self, command: &str) -> Result<(), String> {
@@ -186,18 +219,17 @@ impl Debugger {
         Ok(())
     }
 
-    fn update_breakpoints(&mut self) -> Result<(), String> {
-        let Some(source) = &self.source else {
-            return Ok(());
-        };
-        let breakpoints: Vec<_> = self
+    fn send_breakpoints(&mut self, path: &Path) -> Result<(), String> {
+        let lines: Vec<_> = self
             .breakpoints
-            .iter()
+            .get(path)
+            .into_iter()
+            .flatten()
             .map(|line| json!({"line": line}))
             .collect();
         self.request(
             "setBreakpoints",
-            json!({"source": {"path": source.to_string_lossy()}, "breakpoints": breakpoints}),
+            json!({"source": {"path": plain_path(path)}, "breakpoints": lines}),
         )?;
         Ok(())
     }
@@ -224,7 +256,9 @@ impl Debugger {
                     .unwrap_or_default()
                 {
                     "initialized" => {
-                        let _ = self.update_breakpoints();
+                        for path in self.breakpoints.keys().cloned().collect::<Vec<_>>() {
+                            let _ = self.send_breakpoints(&path);
+                        }
                         let _ = self.request("configurationDone", json!({}));
                     }
                     "stopped" => {
@@ -345,7 +379,7 @@ impl Debugger {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, current_line: usize) -> Vec<Action> {
+    pub fn ui(&mut self, ui: &mut egui::Ui, current: Option<(&Path, usize)>) -> Vec<Action> {
         let mut actions = Vec::new();
         ui.vertical(|ui| {
             ui.add_space(8.0);
@@ -374,14 +408,24 @@ impl Debugger {
                 }
             });
             ui.separator();
-            if ui
-                .button(format!("Toggle Breakpoint at line {current_line}"))
-                .clicked()
-            {
-                actions.push(Action::ToggleBreakpoint(current_line));
+            if let Some((path, line)) = current {
+                if ui.button(format!("Toggle Breakpoint at line {line}")).clicked() {
+                    actions.push(Action::ToggleBreakpoint(path.to_path_buf(), line));
+                }
             }
-            for line in &self.breakpoints {
-                ui.label(format!("● Breakpoint · line {line}"));
+            ui.label(RichText::new("Or click left of a line number.").color(egui::Color32::GRAY));
+            for (path, lines) in &self.breakpoints {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                for &line in lines {
+                    ui.horizontal(|ui| {
+                        if ui.link(format!("● {name}:{line}")).clicked() {
+                            actions.push(Action::Goto(path.clone(), line));
+                        }
+                        if ui.small_button("×").on_hover_text("Remove breakpoint").clicked() {
+                            actions.push(Action::ToggleBreakpoint(path.clone(), line));
+                        }
+                    });
+                }
             }
             ui.separator();
             ui.collapsing("Call stack", |ui| {
@@ -579,5 +623,60 @@ mod tests {
             Some("python3 -m debugpy.adapter")
         );
         assert!(default_adapter(Lang::Js).is_none());
+    }
+}
+
+#[cfg(test)]
+mod breakpoint_tests {
+    use super::*;
+
+    fn lines(d: &Debugger, p: &Path) -> Vec<usize> {
+        d.breakpoints_in(p).unwrap().iter().copied().collect()
+    }
+
+    #[test]
+    fn breakpoints_are_per_file_and_follow_edits() {
+        let (a, b) = (PathBuf::from("a.py"), PathBuf::from("b.py"));
+        let mut d = Debugger::default();
+        for l in [2, 5, 9] {
+            d.action(Action::ToggleBreakpoint(a.clone(), l)).unwrap();
+        }
+        d.action(Action::ToggleBreakpoint(b.clone(), 5)).unwrap();
+        // Two new lines, caret ends on line 5 (typed at line 3).
+        d.shift_breakpoints(&a, 5, 2);
+        assert_eq!(lines(&d, &a), [2, 7, 11]);
+        assert_eq!(lines(&d, &b), [5]);
+        // Lines 6..=8 deleted, caret ends on line 5.
+        d.shift_breakpoints(&a, 5, -3);
+        assert_eq!(lines(&d, &a), [2, 8]);
+    }
+
+    /// Needs `python3 -m debugpy`: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn real_debugpy_stops_at_a_breakpoint() {
+        let dir = std::env::temp_dir().join(format!("kiria-dap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("main.py");
+        std::fs::write(&file, "answer = 41\nanswer += 1\nprint('value', answer)\n").unwrap();
+        let mut d = Debugger::default();
+        d.action(Action::ToggleBreakpoint(file.clone(), 3)).unwrap();
+        d.start("", "", &dir, &file, Lang::Python).unwrap();
+
+        let wait = |d: &mut Debugger, done: &dyn Fn(&Debugger) -> bool| {
+            let start = std::time::Instant::now();
+            while !done(d) {
+                assert!(start.elapsed().as_secs() < 40, "stuck: {} {:?}", d.status, d.output);
+                d.poll();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+        wait(&mut d, &|d| !d.variables.is_empty());
+        assert_eq!(d.frames[0].1, 3);
+        assert!(d.variables.iter().any(|v| v == "answer = 42"), "{:?}", d.variables);
+        d.action(Action::Continue).unwrap();
+        wait(&mut d, &|d| !d.is_active());
+        assert!(d.output.iter().any(|l| l.contains("value")), "{:?}", d.output);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

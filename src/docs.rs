@@ -4,13 +4,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::diagnostics::Diag;
 use crate::diff::{self, LineDiff};
 use crate::editing::Cur;
 use crate::fsutil;
 use crate::highlight::Lang;
+use crate::hold::Hold;
 use crate::storage::{self, RecoveredDoc};
 
 /// Files larger than this are refused (the text widget is not built for them).
@@ -50,6 +51,9 @@ pub struct Doc {
     pub disk_conflict: bool,
     /// The conflict dialog has been shown for it.
     pub conflict_prompted: bool,
+    /// Keeps other programs from saving while there are unsaved edits.
+    hold: Option<Hold>,
+    hold_retry: Option<Instant>,
     pub jump: Option<Jump>,
     pub lang: Lang,
     /// Bumped on every edit.
@@ -88,6 +92,8 @@ impl Doc {
             disk_stamp: None,
             disk_conflict: false,
             conflict_prompted: false,
+            hold: None,
+            hold_retry: None,
             jump: None,
             lang,
             rev: 0,
@@ -193,6 +199,8 @@ impl Doc {
     /// Refuses to overwrite our own file if someone else changed or removed it;
     /// see [`Self::keep_mine`].
     pub fn save_to(&mut self, path: &Path) -> io::Result<()> {
+        // Our own save must get through.
+        self.release_hold();
         let data = self.encoded();
         if self.path.as_deref() == Some(path) {
             let blocked = self.disk_conflict
@@ -218,6 +226,30 @@ impl Doc {
         self.conflict_prompted = false;
         storage::recovery_remove(&self.recovery_key);
         Ok(())
+    }
+
+    /// Takes or drops the hold to match the document's state. Called every
+    /// frame, so it does nothing when already right.
+    pub fn sync_hold(&mut self, enabled: bool) {
+        let path = match &self.path {
+            Some(p) if enabled && self.dirty => p,
+            _ => return self.release_hold(),
+        };
+        if self.hold.as_ref().is_some_and(|h| h.path() == path) {
+            return;
+        }
+        self.hold = None;
+        // A missing or foreign file fails every time: do not hammer it.
+        if self.hold_retry.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.hold = Hold::acquire(path, &storage::hold_notes_dir()).ok().flatten();
+        self.hold_retry = self.hold.is_none().then(Instant::now);
+    }
+
+    pub fn release_hold(&mut self) {
+        self.hold = None;
+        self.hold_retry = None;
     }
 
     /// The user chose their version: the next save may overwrite what is there.
@@ -251,6 +283,9 @@ impl Doc {
             }
         };
         let hash = fsutil::hash(&bytes);
+        if hash != known {
+            self.release_hold();
+        }
         if hash == known {
             // Touched, or changed back.
             self.disk_conflict = false;

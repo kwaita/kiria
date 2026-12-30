@@ -1,6 +1,6 @@
 //! Small stdio Language Server Protocol client for common external servers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -8,7 +8,7 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 
 use serde_json::{json, Value};
 
-use crate::highlight::Lang;
+use crate::highlight::{Code, Lang};
 
 const MAX_FRAME: usize = 32 * 1024 * 1024;
 
@@ -20,6 +20,102 @@ pub struct Event {
     pub result: Option<Value>,
     pub error: Option<String>,
     pub params: Option<Value>,
+}
+
+/// One problem reported by a server. Positions are LSP's: 0-based line and
+/// UTF-16 column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Diag {
+    pub start: (usize, usize),
+    pub end: (usize, usize),
+    /// 1 error, 2 warning, 3 information, 4 hint.
+    pub severity: u8,
+    pub message: String,
+}
+
+/// A [`Diag`] located in the current text, as char offsets.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub start: usize,
+    pub end: usize,
+    /// 0-based.
+    pub line: usize,
+    pub severity: u8,
+    pub message: String,
+}
+
+/// The form of a path used to match a server's URI with an open document.
+pub fn diag_key(path: &Path) -> PathBuf {
+    let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let plain = plain_path(&full);
+    if cfg!(windows) {
+        PathBuf::from(plain.to_lowercase())
+    } else {
+        full
+    }
+}
+
+/// A path without Windows' `\\?\` prefix, which other programs choke on.
+pub fn plain_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    match s.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => s.strip_prefix(r"\\?\").unwrap_or(&s).to_owned(),
+    }
+}
+
+/// Reads the params of `textDocument/publishDiagnostics`.
+pub fn parse_diagnostics(params: &Value) -> Option<(PathBuf, Vec<Diag>)> {
+    let path = path_from_uri(params.get("uri")?.as_str()?)?;
+    let point = |v: &Value| Some((v.get("line")?.as_u64()? as usize, v.get("character")?.as_u64()? as usize));
+    let diags = params
+        .get("diagnostics")?
+        .as_array()?
+        .iter()
+        .filter_map(|d| {
+            Some(Diag {
+                start: point(d.pointer("/range/start")?)?,
+                end: point(d.pointer("/range/end")?)?,
+                severity: d.get("severity").and_then(Value::as_u64).unwrap_or(1).clamp(1, 4) as u8,
+                message: d.get("message")?.as_str()?.to_owned(),
+            })
+        })
+        .collect();
+    Some((diag_key(&path), diags))
+}
+
+/// Places diagnostics in `text`, sorted by position. Positions past the end
+/// (the text moved on since the server looked) are clamped.
+pub fn marks(text: &str, diags: &[Diag]) -> Vec<Mark> {
+    let mut lines = Vec::new(); // (first char offset, line)
+    let mut offset = 0;
+    for line in text.split('\n') {
+        lines.push((offset, line));
+        offset += line.chars().count() + 1;
+    }
+    let locate = |(line, col): (usize, usize)| {
+        let line = line.min(lines.len() - 1);
+        let (first, content) = lines[line];
+        let mut units = 0;
+        let chars = content
+            .chars()
+            .take_while(|c| {
+                units += c.len_utf16();
+                units <= col
+            })
+            .count();
+        (first + chars, line)
+    };
+    let mut out: Vec<Mark> = diags
+        .iter()
+        .map(|d| {
+            let (start, line) = locate(d.start);
+            let end = locate(d.end).0.max(start);
+            Mark { start, end, line, severity: d.severity, message: d.message.clone() }
+        })
+        .collect();
+    out.sort_by_key(|m| (m.start, m.severity));
+    out
 }
 
 #[derive(Default)]
@@ -67,6 +163,13 @@ impl LspManager {
         }
     }
 
+    /// Tells servers about documents that are no longer open.
+    pub fn retain_documents(&mut self, open: &HashSet<&Path>) {
+        for client in self.clients.values_mut() {
+            client.retain_documents(open);
+        }
+    }
+
     pub fn request(
         &mut self,
         root: &Path,
@@ -83,7 +186,12 @@ impl LspManager {
     pub fn poll(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
         for ((root, lang), client) in &mut self.clients {
-            for event in client.poll() {
+            let was_ready = client.ready;
+            let events = client.poll();
+            if client.ready && !was_ready {
+                self.status = None;
+            }
+            for event in events {
                 if let Some(error) = &event.error {
                     self.status = Some(error.clone());
                 }
@@ -112,6 +220,8 @@ struct Client {
     open_docs: HashMap<PathBuf, u64>,
     queued_requests: Vec<Value>,
     settings: Value,
+    /// The exit has been reported; say it once.
+    dead: bool,
 }
 
 struct RawEvent {
@@ -193,6 +303,7 @@ impl Client {
             open_docs: HashMap::new(),
             queued_requests: Vec::new(),
             settings: server_settings(lang),
+            dead: false,
         };
         client.send(json!({
             "jsonrpc": "2.0",
@@ -209,6 +320,7 @@ impl Client {
                         "synchronization": {"dynamicRegistration": false, "willSave": false, "didSave": false},
                         "definition": {"linkSupport": true},
                         "references": {},
+                        "publishDiagnostics": {"relatedInformation": false},
                         "rename": {"prepareSupport": true},
                         "documentSymbol": {"hierarchicalDocumentSymbolSupport": true}
                     },
@@ -274,6 +386,43 @@ impl Client {
             }
     }
 
+    fn retain_documents(&mut self, open: &HashSet<&Path>) {
+        self.queued_docs.retain(|p, _| open.contains(p.as_path()));
+        let closed: Vec<PathBuf> =
+            self.open_docs.keys().filter(|p| !open.contains(p.as_path())).cloned().collect();
+        for path in closed {
+            self.open_docs.remove(&path);
+            let _ = self.notify("textDocument/didClose", json!({"textDocument": {"uri": file_uri(&path)}}));
+        }
+    }
+
+    /// Answers a request from the server; an unanswered one can stall it.
+    fn reply(&self, id: &Value, method: &str, params: Option<&Value>) {
+        let response = match method {
+            "workspace/configuration" => {
+                let items = params.and_then(|p| p.get("items")).and_then(Value::as_array);
+                let values: Vec<Value> = items
+                    .into_iter()
+                    .flatten()
+                    .map(|item| {
+                        let section = item.get("section").and_then(Value::as_str).unwrap_or("");
+                        section
+                            .split('.')
+                            .try_fold(&self.settings, |v, key| v.get(key))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    })
+                    .collect();
+                json!({"jsonrpc": "2.0", "id": id, "result": values})
+            }
+            "client/registerCapability" | "client/unregisterCapability" | "window/workDoneProgress/create" => {
+                json!({"jsonrpc": "2.0", "id": id, "result": null})
+            }
+            _ => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "not supported"}}),
+        };
+        let _ = self.send(response);
+    }
+
     fn poll(&mut self) -> Vec<RawEvent> {
         let mut out = Vec::new();
         loop {
@@ -290,8 +439,13 @@ impl Client {
                         continue;
                     }
                     if let Some(method) = message.get("method").and_then(Value::as_str) {
+                        // Server requests have their own ids: never match them to ours.
+                        if let Some(id) = message.get("id") {
+                            self.reply(id, method, message.get("params"));
+                            continue;
+                        }
                         out.push(RawEvent {
-                            id: message.get("id").and_then(Value::as_u64),
+                            id: None,
                             method: Some(method.to_owned()),
                             result: None,
                             error: None,
@@ -335,6 +489,9 @@ impl Client {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    if std::mem::replace(&mut self.dead, true) {
+                        break;
+                    }
                     out.push(RawEvent {
                         id: None,
                         method: None,
@@ -366,6 +523,8 @@ fn server_command(lang: Lang) -> Option<(String, Vec<String>)> {
         Lang::Json => ("vscode-json-language-server", &["--stdio"]),
         Lang::Yaml => ("yaml-language-server", &["--stdio"]),
         Lang::Toml => ("taplo", &["lsp", "stdio"]),
+        Lang::Code(Code::C | Code::Cpp) => ("clangd", &[]),
+        Lang::Code(Code::Go) => ("gopls", &[]),
         _ => return None,
     };
     Some((
@@ -450,6 +609,7 @@ fn language_id_for_path(path: &Path) -> &'static str {
         Lang::Sql => "sql",
         Lang::Shell => "shellscript",
         Lang::Markdown => "markdown",
+        Lang::Code(code) => code.language_id(),
         Lang::None => "plaintext",
     }
 }
@@ -615,6 +775,62 @@ mod tests {
             .unwrap()
             .iter()
             .any(|path| path == "target"));
+    }
+
+    #[test]
+    fn diagnostics_map_utf16_columns_to_chars() {
+        let d = |start, end| Diag { start, end, severity: 1, message: "m".into() };
+        // The emoji is one char but two UTF-16 units.
+        let m = marks("a\n\u{1F600}bc", &[d((1, 2), (1, 3)), d((9, 0), (9, 4))]);
+        assert_eq!((m[1].start, m[1].end, m[1].line), (3, 4, 1));
+        assert!(m[0].end <= 5);
+    }
+
+    /// Needs `basedpyright-langserver` on PATH: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn real_python_server_reports_clears_and_completes() {
+        let dir = std::env::temp_dir().join(format!("kiria-lsp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("main.py");
+        let broken = "import os\n\ndef f() -> int:\n    return \"no\"\n\nos.pa";
+        std::fs::write(&file, broken).unwrap();
+        let mut lsp = LspManager::default();
+        lsp.sync_document(&dir, &file, Lang::Python, broken, 1, "");
+
+        let wait = |lsp: &mut LspManager, done: &dyn Fn(&Event) -> bool| {
+            let start = std::time::Instant::now();
+            while start.elapsed().as_secs() < 40 {
+                for event in lsp.poll() {
+                    assert!(event.error.is_none(), "{:?}", event.error);
+                    if done(&event) {
+                        return event;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("the language server did not answer");
+        };
+        let publishes = |e: &Event| e.method.as_deref() == Some("textDocument/publishDiagnostics");
+
+        let event = wait(&mut lsp, &publishes);
+        let (path, diags) = parse_diagnostics(&event.params.unwrap()).unwrap();
+        assert_eq!(path, diag_key(&file));
+        assert!(diags.iter().any(|d| d.severity == 1 && d.start.0 == 3), "{diags:?}");
+
+        let at = broken.chars().count();
+        let id = lsp
+            .request(&dir, Lang::Python, "textDocument/completion", text_document_position(&file, broken, at))
+            .unwrap();
+        let event = wait(&mut lsp, &|e| e.id == Some(id));
+        assert!(event.result.unwrap().to_string().contains("\"path\""));
+
+        lsp.sync_document(&dir, &file, Lang::Python, "x = 1\n", 2, "");
+        wait(&mut lsp, &|e| {
+            publishes(e) && parse_diagnostics(e.params.as_ref().unwrap()).unwrap().1.is_empty()
+        });
+        lsp.retain_documents(&HashSet::new());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -137,7 +137,7 @@ pub fn outline(lang: Lang, text: &str) -> Vec<Symbol> {
                     add(line.trim_matches(['[', ']']), "table");
                 }
             }
-            Lang::Json | Lang::None => {}
+            Lang::Json | Lang::Code(_) | Lang::None => {}
         }
     }
     out

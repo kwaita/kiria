@@ -36,6 +36,8 @@ pub struct Settings {
     pub restore_session: bool,
     pub autosave: bool,
     pub autosave_delay_secs: f32,
+    /// Stop other programs saving over files with unsaved edits here.
+    pub hold_unsaved_files: bool,
     pub tab_spaces: bool,
     pub tab_width: u8,
     pub auto_indent: bool,
@@ -97,6 +99,7 @@ impl Default for Settings {
             restore_session: true,
             autosave: true,
             autosave_delay_secs: 3.0,
+            hold_unsaved_files: true,
             tab_spaces: true,
             tab_width: 4,
             auto_indent: true,
@@ -321,6 +324,11 @@ fn own_dir() -> PathBuf {
     base.join(instance_name())
 }
 
+/// Where this instance notes the files it holds (see `hold`).
+pub fn hold_notes_dir() -> PathBuf {
+    own_dir()
+}
+
 pub fn recovery_write(key: &str, doc: &RecoveredDoc) {
     if let Ok(json) = serde_json::to_vec(doc) {
         write_atomic(&own_dir().join(format!("{key}.json")), &json);
@@ -333,7 +341,13 @@ pub fn recovery_remove(key: &str) {
 
 /// Drops this instance's snapshots (quit without saving).
 pub fn recovery_discard_own() {
-    let _ = fs::remove_dir_all(recovery_dir().join(instance_name()));
+    // Snapshots only: hold notes must survive until the holds are released.
+    let own = recovery_dir().join(instance_name());
+    for entry in fs::read_dir(own).into_iter().flatten().flatten() {
+        if entry.path().extension().is_some_and(|x| x == "json") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// On a normal exit: removes our folder and lock if nothing is left in them.
@@ -392,6 +406,8 @@ fn claim_in(base: &Path, own: &str) -> Orphans {
             let Some(lock) = try_claim(&path.with_extension("lock")) else {
                 continue; // still running
             };
+            // It died holding files read-only: give them back.
+            crate::hold::restore_left_behind(&path);
             let mut found: Vec<PathBuf> = fs::read_dir(&path)
                 .map(|r| r.flatten().map(|e| e.path()).filter(|p| is_json(p)).collect())
                 .unwrap_or_default();

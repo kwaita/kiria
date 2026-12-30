@@ -3,6 +3,7 @@
 //! cursors, auto-indent and bracket pairing.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ use egui_material3::ColorRole;
 use crate::docs::Doc;
 use crate::editing::{self, Cfg, Cur, Op};
 use crate::highlight::{self, Palette};
+use crate::lsp::Mark;
 use crate::theme;
 
 const GUTTER_PAD: f32 = 16.0;
@@ -26,6 +28,7 @@ const MAX_PAINTED_MATCHES: usize = 800;
 const ADDED: Color32 = Color32::from_rgb(0x4C, 0xAF, 0x50);
 const MODIFIED: Color32 = Color32::from_rgb(0xF0, 0xA0, 0x30);
 const REMOVED: Color32 = Color32::from_rgb(0xE5, 0x39, 0x35);
+const INFO: Color32 = Color32::from_rgb(0x42, 0x99, 0xE1);
 
 /// Edit-menu operations that act on the editor's text and selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +60,10 @@ pub struct Params<'a> {
     pub bracket_match: bool,
     pub show_markers: bool,
     pub show_diagnostics: bool,
+    /// Language-server problems in this document, sorted by position.
+    pub lsp: &'a [Mark],
+    /// 1-based lines with a breakpoint; `None` hides them.
+    pub breakpoints: Option<&'a BTreeSet<usize>>,
 }
 
 pub struct EditorOutput {
@@ -73,6 +80,8 @@ pub struct EditorOutput {
     pub scroll: (f32, f32),
     /// Message of the syntax problem under the caret, if any.
     pub problem: Option<String>,
+    /// 1-based line whose gutter was clicked.
+    pub gutter_clicked: Option<usize>,
 }
 
 enum ExtraUpdate {
@@ -217,6 +226,20 @@ fn intercept(ctx: &Context, id: Id, doc: &mut Doc, cfg: &Cfg) -> bool {
     changed
 }
 
+/// A wavy underline from `x0` to `x1`.
+fn squiggle(painter: &egui::Painter, x0: f32, x1: f32, y: f32, color: Color32) {
+    let mut pts = Vec::new();
+    let mut x = x0;
+    let mut up = false;
+    while x < x1 {
+        pts.push(egui::pos2(x, if up { y - 1.5 } else { y + 0.5 }));
+        x += 2.0;
+        up = !up;
+    }
+    pts.push(egui::pos2(x1, if up { y - 1.5 } else { y + 0.5 }));
+    painter.add(Shape::line(pts, Stroke::new(1.2, color)));
+}
+
 /// Draws the editor for `doc`, filling the available space.
 pub fn show(
     ui: &mut Ui,
@@ -331,6 +354,7 @@ pub fn show(
     let mut changed = false;
     let mut info = (1usize, 1usize, 0usize);
     let mut new_extra = ExtraUpdate::Keep;
+    let mut gutter_clicked = None;
     let panel_rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(panel_rect, 0.0, c_editor_bg);
 
@@ -583,17 +607,7 @@ pub fn show(
                     let b = galley.pos_from_cursor(CCursor::new(d.end)).translate(off);
                     let same_row = (a.min.y - b.min.y).abs() < 1.0;
                     let x1 = if same_row { b.min.x.max(a.min.x + char_w) } else { a.min.x + char_w * (d.end - d.start).min(40) as f32 };
-                    let y = a.max.y - 1.5;
-                    let mut pts = Vec::new();
-                    let mut x = a.min.x;
-                    let mut up = false;
-                    while x < x1 {
-                        pts.push(egui::pos2(x, if up { y - 1.5 } else { y + 0.5 }));
-                        x += 2.0;
-                        up = !up;
-                    }
-                    pts.push(egui::pos2(x1, if up { y - 1.5 } else { y + 0.5 }));
-                    ui.painter().add(Shape::line(pts, Stroke::new(1.2, REMOVED)));
+                    squiggle(ui.painter(), a.min.x, x1, a.max.y - 1.5, REMOVED);
                 }
                 if let Some(p) = pointer.filter(|p| text_rect.contains(*p)) {
                     let idx = galley.cursor_from_pos(p.to_vec2() - off).index.0;
@@ -607,6 +621,68 @@ pub fn show(
                 }
             }
 
+            // Language-server problems: underline, message after the line, hover.
+            if !params.lsp.is_empty() {
+                let top_y = origin.y + viewport.min.y - row_h;
+                let bot_y = origin.y + viewport.max.y + row_h;
+                let color = |severity: u8| match severity {
+                    1 => REMOVED,
+                    2 => MODIFIED,
+                    _ => INFO,
+                };
+                let mut hover = Vec::new();
+                let pointed = pointer
+                    .filter(|p| text_rect.contains(*p))
+                    .map(|p| (p, galley.cursor_from_pos(p.to_vec2() - off).index.0));
+                for m in params.lsp {
+                    let a = galley.pos_from_cursor(CCursor::new(m.start)).translate(off);
+                    if a.min.y < top_y || a.min.y > bot_y {
+                        continue;
+                    }
+                    let b = galley.pos_from_cursor(CCursor::new(m.end)).translate(off);
+                    let same_row = (a.min.y - b.min.y).abs() < 1.0;
+                    let x1 = if same_row { b.min.x.max(a.min.x + char_w) } else { a.min.x + char_w * 8.0 };
+                    squiggle(ui.painter(), a.min.x, x1, a.max.y - 1.5, color(m.severity));
+                    if let Some((p, idx)) = pointed {
+                        if idx >= m.start && idx <= m.end.max(m.start + 1) && p.y >= a.min.y && p.y <= a.max.y {
+                            hover.push(m.message.as_str());
+                        }
+                    }
+                }
+                if !hover.is_empty() {
+                    output.response.response.clone().on_hover_text(hover.join("\n\n"));
+                }
+                // The worst problem of each line, written after its text.
+                let mut worst: BTreeMap<usize, &Mark> = BTreeMap::new();
+                for m in params.lsp {
+                    let w = worst.entry(m.line).or_insert(m);
+                    if m.severity < w.severity {
+                        *w = m;
+                    }
+                }
+                let note_font = FontId::proportional((params.font_size - 1.5).max(8.0));
+                let mut line = 0usize;
+                for placed in &galley.rows {
+                    let y = output.galley_pos.y + placed.pos.y;
+                    let last_row_of_line = placed.ends_with_newline || std::ptr::eq(placed, galley.rows.last().unwrap());
+                    if last_row_of_line {
+                        if let Some(m) = worst.get(&line).filter(|_| y >= top_y && y <= bot_y) {
+                            let x = output.galley_pos.x + placed.pos.x + placed.row.size.x + char_w * 3.0;
+                            ui.painter().text(
+                                egui::pos2(x, y + row_h / 2.0),
+                                Align2::LEFT_CENTER,
+                                m.message.lines().next().unwrap_or_default(),
+                                note_font.clone(),
+                                color(m.severity).gamma_multiply(0.85),
+                            );
+                        }
+                    }
+                    if placed.ends_with_newline {
+                        line += 1;
+                    }
+                }
+            }
+
             // Sticky gutter: pinned to the left edge of the visible area.
             let g_left = origin.x + viewport.min.x;
             let g_top = origin.y + viewport.min.y;
@@ -615,6 +691,25 @@ pub fn show(
                 egui::pos2(g_left, g_top),
                 egui::pos2(g_left + gutter_w, g_bottom),
             );
+            // Registered after the text so that it wins the click when they overlap.
+            let hovered_line = params.breakpoints.and_then(|_| {
+                let r = ui
+                    .interact(gutter, id.with("gutter"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let p = r.hover_pos().or(r.interact_pointer_pos())?;
+                let mut line = 1;
+                for placed in &galley.rows {
+                    let y = output.galley_pos.y + placed.pos.y;
+                    if p.y >= y && p.y < y + placed.rect().height() {
+                        if r.clicked() {
+                            gutter_clicked = Some(line);
+                        }
+                        return Some(line);
+                    }
+                    line += usize::from(placed.ends_with_newline);
+                }
+                None
+            });
             let painter = ui.painter();
             painter.rect_filled(gutter, 0.0, c_gutter_bg);
             painter.line_segment(
@@ -631,6 +726,14 @@ pub fn show(
                 let h = placed.rect().height();
                 if y + h >= g_top && y <= g_bottom {
                     let active = caret_rect.is_some_and(|c| (c.min.y - y).abs() < 1.0);
+                    if let Some(points) = params.breakpoints.filter(|_| first_row_of_line) {
+                        let set = points.contains(&(line_idx + 1));
+                        if set || hovered_line == Some(line_idx + 1) {
+                            let alpha = if set { 1.0 } else { 0.4 };
+                            let dot = egui::pos2(gutter.left() + 8.0, y + h / 2.0);
+                            painter.circle_filled(dot, 4.5, REMOVED.gamma_multiply(alpha));
+                        }
+                    }
                     if first_row_of_line && params.show_line_numbers {
                         painter.text(
                             egui::pos2(gutter.right() - GUTTER_PAD, y + h / 2.0),
@@ -723,6 +826,7 @@ pub fn show(
         cursors: 1 + doc.extra.len(),
         scroll,
         problem,
+        gutter_clicked,
     }
 }
 
